@@ -19,7 +19,7 @@ export function safeOperatorNext(value, defaultSlug = 'live-scavenger-hunt') {
   try {
     const url = new URL(value, 'https://booth.invalid');
     if (url.origin !== 'https://booth.invalid' ||
-        !/^\/e\/[a-z0-9-]{1,80}\/(?:operator|metrics)\/?$/.test(url.pathname)) return fallback;
+        !/^\/e\/[a-z0-9-]{1,80}\/(?:arena|operator|metrics)\/?$/.test(url.pathname)) return fallback;
     return url.pathname + url.search + url.hash;
   } catch { return fallback; }
 }

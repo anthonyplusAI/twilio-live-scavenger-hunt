@@ -84,6 +84,18 @@ test('Google OAuth refuses unverified, outside-domain, missing Workspace, and in
   } finally { store.close(); }
 });
 
+test('Google sign-in for booth cameras returns the operator to the arena', async () => {
+  const { store, google } = providerFixture();
+  try {
+    const path = '/e/live-scavenger-hunt/arena';
+    const start = await google.start(path);
+    const state = new URL(start.authorizationUrl).searchParams.get('state');
+    const flow = google.consumeFlow(state, start.cookie.split(';')[0]);
+    const result = await google.complete(flow, 'authorization-code');
+    assert.equal(result.nextPath, path);
+  } finally { store.close(); }
+});
+
 test('Google sign-in is disabled without a complete configuration and return paths stay local', async () => {
   const store = new Store(':memory:');
   try {

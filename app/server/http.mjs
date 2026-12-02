@@ -17,6 +17,8 @@ const ASSET_TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascri
 const VOTER_COOKIE = 'signal_stadium_voter';
 const GITHUB_REPO_URL = 'https://github.com/anthonyplusAI/twilio-live-scavenger-hunt';
 const BODY_LIMIT = 240_000;
+const isLiveCameraPlayer = player => player?.slot && player.mediaConnected &&
+  ['joined', 'ready', 'locked', 'active'].includes(player.status);
 const statusFor = error => error.status || ({
   not_found: 404, unauthorized: 401, forbidden: 403, revision_conflict: 409,
   player_kicked: 403,
@@ -384,8 +386,14 @@ export function createHttpServer({ store, engine, auth, media, judge, integratio
         if (method === 'GET' && frameMatch) {
           auth.require(req.headers.cookie, 'operator');
           const playerId = decodeURIComponent(frameMatch[1]);
-          const visible = engine.snapshot(slug).state.roster.some(player => player.id === playerId);
-          const buffer = visible ? media.getFrame(event.id, playerId) : null;
+          const { state } = engine.snapshot(slug);
+          const player = state.roster.find(item => item.id === playerId);
+          const liveHeat = url.searchParams.get('live');
+          const visible = liveHeat === null ? Boolean(player) :
+            liveHeat === String(state.heat) && state.phase !== 'result' && isLiveCameraPlayer(player);
+          const buffer = visible ? media.getFrame(event.id, playerId, {
+            liveHeat: liveHeat === null ? null : state.heat,
+          }) : null;
           if (!buffer) throw new ValidationError('Frame not available.', 'not_found');
           return text(res, 200, buffer, 'image/jpeg');
         }
@@ -431,8 +439,10 @@ export function createHttpServer({ store, engine, auth, media, judge, integratio
         throw new ValidationError('Reconnect your live camera before submitting a find.', 'media_required');
       if (!String(req.headers['content-type'] || '').toLowerCase().startsWith('image/jpeg'))
         throw new ValidationError('Send one JPEG camera frame.', 'invalid_content_type');
+      const captureHeat = req.headers['x-camera-heat'];
+      const heat = captureHeat === String(player.heat) && isLiveCameraPlayer(player) ? player.heat : null;
       const buffer = await readBuffer(req, 150_000);
-      const receipt = media.storeFrame(event.id, player.id, buffer);
+      const receipt = media.storeFrame(event.id, player.id, buffer, { heat });
       void judge.submit({ slug, playerId: player.id, buffer, receiptAt: Date.parse(receipt.receivedAt), source: 'phone' })
         .catch(error => console.error(`Evidence review: ${error.message}`));
       return json(res, 200, { ok: true });

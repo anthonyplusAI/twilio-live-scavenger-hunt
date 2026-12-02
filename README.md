@@ -18,10 +18,12 @@ A live camera race that turns an expo booth into a moment the whole crowd can wa
 <p align="center">
   <a href="https://live-scavenger-hunt.delightfulwave-e00d5e3d.centralus.azurecontainerapps.io/e/live-scavenger-hunt/arena?demo=hunt&amp;players=4"><strong>▶ Open the hosted arena preview</strong></a>
   &nbsp;·&nbsp;
+  <a href="https://live-scavenger-hunt.delightfulwave-e00d5e3d.centralus.azurecontainerapps.io/login?next=%2Fe%2Flive-scavenger-hunt%2Farena"><strong>Sign in to the booth display</strong></a>
+  &nbsp;·&nbsp;
   <a href="https://live-scavenger-hunt.delightfulwave-e00d5e3d.centralus.azurecontainerapps.io/e/live-scavenger-hunt/play?demo=build"><strong>Explore the product story</strong></a>
 </p>
 
-<p align="center"><em>Read-only visual previews on the hosted app. A live heat uses the media mode shown in Operator → Preflight.</em></p>
+<p align="center"><em>The arena preview and product story use visual fixtures. A live heat uses the media mode shown in Operator → Preflight.</em></p>
 
 ![Four-player Live Scavenger Hunt arena preview with a prominent play QR and smaller GitHub star QR](docs/visuals/live-scavenger-hunt-arena-4-players.png)
 
@@ -53,7 +55,7 @@ Scanning the same event QR again in the same browser profile restores the event-
 
 The arena adjusts its portrait-card layout to the number of players. The phone requests portrait capture without forcing a crop; if a browser supplies a landscape track and supports canvas capture, the app letterboxes its full frame in a portrait stream for the phone and Twilio Video wall. Otherwise, the preview and arena tiles fit the browser's original frame within the portrait spot. The phone submits an uncropped, downscaled camera frame for judging; in live Video mode, wall evidence is a fallback when phone frames are missing or stale. The phone preview and wall use the same unmirrored left-to-right orientation, so printed words read correctly in both places. The clue stays sealed until the roster locks and the shared countdown reaches **GO**. Every screen uses the official Twilio bug mark for its browser icon.
 
-**Go live** connects the phone to the arena after the local camera check. In Twilio Video mode, a signed-in arena shows the camera when the subscribed feed starts playing. The signed Twilio callback confirms the player's heat readiness independently, and the phone sends judging snapshots in the background. New heat rooms can accommodate six phones and two signed-in arena displays, so staff can check a feed alongside the main display. Fallback judging snapshots share one sampling rate per player across both displays.
+**Go live** connects the phone after the local camera check. On the booth display, use **Sign in for cameras** to sign in and return directly to the arena. The ready count tracks who can start the heat. Each tile shows **Live** once Twilio video plays on that display. A signed-in wall can show short-lived phone **Snapshots** while it waits for video. The phone also sends snapshots for judging. New heat rooms can accommodate six phones and two signed-in displays. Wall judging snapshots share one sampling rate per player across both displays.
 
 When all configured player spots are occupied, or a heat has locked, a new visitor enters the next-heat waitlist with their camera off. Their phone shows a private, exact place in line and a capacity-based estimate in heats; the app does not promise a minute countdown because booth pauses and judging can vary. The oldest waiting visitor takes the next open lobby spot when someone leaves, is removed, times out, or an admin increases capacity. New arrivals and returning players cannot jump ahead. At the next heat, the oldest queued visitors get the available spots and reconnect their cameras. Auto-advance can open that next lobby after the result, but a heat in Operator mode still waits for staff to press **Start heat**.
 
@@ -120,9 +122,11 @@ The motion plays in the browser: the arena spotlights a first find and acknowled
 
 The lobby shows how many players are ready and whether it is waiting for the minimum or giving others time to join:
 
-![Local rehearsal arena lobby showing one ready player, the need for one more, and the scan-to-play QR](docs/visuals/live-scavenger-hunt-arena-lobby.png)
+![Local signed-out arena preview showing a ready player, a staff sign-in prompt for cameras, and the scan-to-play QR](docs/visuals/live-scavenger-hunt-arena-lobby.png)
 
-<p align="center"><em>Local visual preview with illustrated player spots; no live camera feed is shown.</em></p>
+![Local signed-in arena preview with a synthetic color test pattern and the Snapshots label](docs/visuals/live-scavenger-hunt-arena-snapshots-fixture.png)
+
+<p align="center"><em>Local visual previews with illustrated player spots and a synthetic camera test pattern.</em></p>
 
 Visitors can also join while the booth is paused. The arena keeps the play QR visible, and a joined phone explains that its heat is on hold:
 

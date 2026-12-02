@@ -14,6 +14,8 @@ const pad = value => String(value || 0).padStart(2, '0');
 const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
 const countdownRetryDelays = [350, 700, 1_400, 2_800, 2_800];
 const wallAuthMaxAge = 15_000;
+const snapshotInterval = 1_400;
+const snapshotDisplayAge = 5_000;
 const displayId = globalThis.crypto?.randomUUID?.();
 
 const app = {
@@ -36,7 +38,7 @@ const app = {
   mediaStatus: 'Connecting',
   wallRoom: null,
   videoTracks: new Map(),
-  rehearsalFrames: new Map(),
+  cameraFrames: new Map(),
   evidenceSent: new Map(),
   evidenceBusy: new Set(),
   csrfToken: null,
@@ -54,6 +56,7 @@ const app = {
 };
 
 $('operatorLink').href = `${routeBase}/operator`;
+$('cameraSignIn').href = `/login?next=${encodeURIComponent(`${routeBase}/arena`)}`;
 $('joinLink').href = `${routeBase}/play`;
 $('joinQr').src = `${apiBase}/qr.svg?target=play`;
 $('voteLink').href = `${routeBase}/vote`;
@@ -68,6 +71,8 @@ const canShowCamera = player => player.slot && ['joined', 'ready', 'locked', 'ac
 const cameraPlayer = id => roster().find(player => player.id === id && canShowCamera(player));
 const phase = () => app.state?.phase || 'lobby';
 const winnerIds = () => Array.isArray(app.state?.winners) ? app.state.winners : [];
+const cameraIdleStatus = () => app.wallAuthorized ? 'Camera connecting' : 'Sign in';
+const frameStatus = () => app.event.mediaMode === 'twilio' ? 'Snapshots' : 'Live';
 
 async function fetchJson(url, options = {}) {
   const response = await fetch(url, { credentials: 'same-origin', ...options });
@@ -197,7 +202,8 @@ function captureResultFrames(nextState) {
   app.resultFrameHeat = nextState.heat;
   for (const player of nextState.roster || []) {
     const tile = app.state?.heat === nextState.heat ? playerTile(player.id) : null;
-    const source = tile?.classList.contains('is-live') ? tile.querySelector('.feed-video') : null;
+    const source = tile?.classList.contains('is-live')
+      ? tile.querySelector(tile.classList.contains('is-snapshot') ? '.camera-snapshot' : '.feed-video') : null;
     const frame = captureStill(source) ||
       (app.lastGoodFrames.get(player.id)?.heat === nextState.heat ? app.lastGoodFrames.get(player.id).source : null);
     if (frame) app.resultFrames.set(player.id, frame);
@@ -289,7 +295,7 @@ function applyState(payload) {
   const modeChanged = payload.event && app.event && payload.event.mediaMode !== app.event.mediaMode;
   if (app.state && (nextHeat !== app.state.heat || modeChanged)) {
     disconnectWall();
-    clearRehearsalFrames();
+    clearCameraFrames();
     app.lastGoodFrames.clear();
     app.mediaStatus = 'Video reconnecting';
   }
@@ -303,8 +309,8 @@ function applyState(payload) {
     removeTrack(id);
     app.evidenceSent.delete(id);
   }
-  for (const id of app.rehearsalFrames.keys()) {
-    if (phase() === 'result' || !cameraPlayer(id)?.mediaConnected) removeRehearsalFrame(id);
+  for (const id of app.cameraFrames.keys()) {
+    if (phase() === 'result' || !cameraPlayer(id)?.mediaConnected) removeCameraFrame(id);
   }
   app.lastPayloadAt = Date.now();
   app.connected = true;
@@ -337,6 +343,7 @@ function render() {
   const signature = JSON.stringify({
     event: app.event,
     mediaStatus: app.mediaStatus,
+    wallAuthorized: app.wallAuthorized,
     phase: currentPhase,
     paused: app.state.paused,
     heat: app.state.heat,
@@ -355,6 +362,10 @@ function render() {
   document.title = `${app.event.name || 'Live Scavenger Hunt'} · Live arena`;
   $('heatNumber').textContent = previewMode ? 'PREVIEW' : `HEAT ${pad(app.state.heat || 1)}`;
   $('liveMark').textContent = app.mediaStatus;
+  const needsSignIn = !previewMode && currentPhase !== 'result' && !app.wallAuthorized &&
+    app.event.mediaMode !== 'unconfigured' && roster().some(canShowCamera);
+  $('cameraSignIn').hidden = !needsSignIn;
+  screen.classList.toggle('has-camera-sign-in', needsSignIn);
   renderTiles();
   syncResultEffects();
   const voteOpen = Boolean(vote && !app.state.paused);
@@ -416,11 +427,16 @@ function tileMarkup(player, slot, winner, index) {
   const open = !player;
   const label = open ? 'Open spot' : player.alias || `Player ${pad(slot)}`;
   const finished = phase() === 'result' && !open;
-  const status = winner ? winnerIds().length > 1 ? 'Co-winner' : 'Winner' : open ? 'Scan to play' : finished ? winnerIds().length ? 'Nice try' : 'Played' : previewMode && player.mediaConnected ? 'Live' : player.status === 'ready' ? 'Ready' : 'Connecting';
+  const status = winner ? winnerIds().length > 1 ? 'Co-winner' : 'Winner'
+    : open ? 'Scan to play'
+    : finished ? winnerIds().length ? 'Nice try' : 'Played'
+    : previewMode ? player.mediaConnected ? 'Live' : player.status === 'ready' ? 'Ready' : 'Connecting'
+    : cameraIdleStatus();
   const accessibleLabel = open ? `Open camera spot ${pad(slot)}. Scan to play.` : `${label}${winner ? ', winner' : finished ? ', played this heat' : ', player'}`;
   const art = previewMode && !open ? `<img class="portrait-svg demo-portrait" src="/assets/arena-preview-player-${index + 1}.svg" alt="">` : `<div class="camera-placeholder">${cameraPortrait}</div>`;
   const stamp = winner ? `<div class="winner-stamp" aria-hidden="true"><span>✦</span><strong>${winnerIds().length > 1 ? 'Shared win' : 'First find'}</strong></div>` : '';
-  return `<article class="player-tile ${open ? 'is-open' : 'is-ready'} ${winner ? 'is-winner' : finished && winnerIds().length ? 'is-played' : ''}" data-player-id="${open ? '' : escapeHtml(player.id)}" style="--tile-delay:${index * 55}ms" aria-label="${escapeHtml(accessibleLabel)}"><div class="feed-art">${art}</div>${stamp}<div class="tile-top"><span class="tile-number">${pad(slot)}</span><span class="tile-signal" aria-hidden="true"><i></i><i></i><i></i></span></div><div class="tile-bottom"><span class="tile-name">${escapeHtml(label)}</span><span class="tile-state">${status}</span></div></article>`;
+  const showCameraStatus = !previewMode && !open && !finished ? 'has-camera-status' : '';
+  return `<article class="player-tile ${open ? 'is-open' : 'is-ready'} ${showCameraStatus} ${winner ? 'is-winner' : finished && winnerIds().length ? 'is-played' : ''}" data-player-id="${open ? '' : escapeHtml(player.id)}" style="--tile-delay:${index * 55}ms" aria-label="${escapeHtml(accessibleLabel)}"><div class="feed-art">${art}</div>${stamp}<div class="tile-top"><span class="tile-number">${pad(slot)}</span><span class="tile-signal" aria-hidden="true"><i></i><i></i><i></i></span></div><div class="tile-bottom"><span class="tile-name">${escapeHtml(label)}</span><span class="tile-state">${status}</span></div></article>`;
 }
 
 function syncResultEffects() {
@@ -463,7 +479,7 @@ function renderTiles() {
     if (empty >= 0) slots[empty] = player;
   }
   const signature = JSON.stringify({
-    heat: app.state.heat, phase: phase(), winners: winnerIds(),
+    heat: app.state.heat, phase: phase(), winners: winnerIds(), wallAuthorized: app.wallAuthorized,
     slots: slots.map(player => player && [player.id, player.alias, player.status, player.slot]),
   });
   if (signature === app.tileSignature) { layoutTiles(); return; }
@@ -474,8 +490,8 @@ function renderTiles() {
     for (const [id, source] of app.resultFrames) showResultFrame(id, source);
   } else {
     for (const [id, track] of app.videoTracks) attachTrack(id, track);
-    for (const [id, { image }] of app.rehearsalFrames) {
-      if (image) attachFeed(id, image, true);
+    for (const [id, { image }] of app.cameraFrames) {
+      if (image) attachFeed(id, image);
     }
   }
   layoutTiles();
@@ -569,27 +585,32 @@ function playerTile(id) {
   return [...players.children].find(child => child.dataset.playerId === id);
 }
 
-function setTileLive(id, live) {
+function setTileCamera(id) {
   const tile = playerTile(id);
   if (!tile || phase() === 'result') return;
-  tile.classList.toggle('is-live', live);
-  tile.querySelector('.tile-state').textContent = live ? 'Live' : cameraPlayer(id)?.status === 'ready' ? 'Ready' : 'Connecting';
+  const label = app.videoTracks.get(id)?.playing ? 'Live' : app.cameraFrames.get(id)?.image ? frameStatus() : '';
+  tile.classList.toggle('is-live', Boolean(label));
+  tile.classList.toggle('is-snapshot', label === 'Snapshots');
+  tile.querySelector('.tile-state').textContent = label || cameraIdleStatus();
 }
 
-function attachFeed(id, element, live) {
+function attachFeed(id, element) {
   if (!app.wallAuthorized || phase() === 'result' || !cameraPlayer(id)) return false;
   const art = playerTile(id)?.querySelector('.feed-art');
   if (!art) return false;
   element.classList.add('feed-video');
   const moved = element.parentElement !== art;
-  // Keep the placeholder on top until the camera has started playing.
-  if (moved) art.prepend(element);
-  setTileLive(id, live);
+  if (moved) {
+    // An unplayed video sits behind the placeholder or current snapshot.
+    if (element.tagName === 'VIDEO') art.prepend(element);
+    else art.append(element);
+  }
+  setTileCamera(id);
   return moved;
 }
 
-function attachTrack(id, { element, playing }) {
-  if (attachFeed(id, element, playing)) void element.play().catch(() => {});
+function attachTrack(id, { element }) {
+  if (attachFeed(id, element)) void element.play().catch(() => {});
 }
 
 function addTrack(id, element) {
@@ -601,8 +622,11 @@ function addTrack(id, element) {
 
   const updatePlayback = event => {
     entry.playing = event.type === 'playing';
-    if (entry.playing) rememberPlayerFrame(id, element);
-    if (element.parentElement === playerTile(id)?.querySelector('.feed-art')) setTileLive(id, entry.playing);
+    if (entry.playing) {
+      removeCameraFrame(id);
+      rememberPlayerFrame(id, element);
+    }
+    if (element.parentElement === playerTile(id)?.querySelector('.feed-art')) setTileCamera(id);
   };
   for (const event of ['playing', 'waiting', 'pause', 'ended', 'emptied']) {
     element.addEventListener(event, updatePlayback, { signal: listeners.signal });
@@ -618,7 +642,7 @@ function removeTrack(id) {
   listeners.abort();
   element.remove();
   app.videoTracks.delete(id);
-  setTileLive(id, false);
+  setTileCamera(id);
 }
 
 function disconnectWall() {
@@ -629,14 +653,18 @@ function disconnectWall() {
   room?.session?.disconnect();
 }
 
-function removeRehearsalFrame(id) {
-  app.rehearsalFrames.get(id)?.image?.remove();
-  app.rehearsalFrames.delete(id);
-  setTileLive(id, false);
+function removeCameraFrame(id) {
+  const frame = app.cameraFrames.get(id);
+  if (!frame) return;
+  app.cameraFrames.delete(id);
+  clearTimeout(frame.expiry);
+  frame.pending?.removeAttribute('src');
+  frame.image?.remove();
+  setTileCamera(id);
 }
 
-function clearRehearsalFrames() {
-  for (const id of app.rehearsalFrames.keys()) removeRehearsalFrame(id);
+function clearCameraFrames() {
+  for (const id of app.cameraFrames.keys()) removeCameraFrame(id);
 }
 
 function revokeWallAuthorization(status) {
@@ -645,7 +673,7 @@ function revokeWallAuthorization(status) {
   app.wallAuthUntil = 0;
   app.csrfToken = null;
   disconnectWall();
-  clearRehearsalFrames();
+  clearCameraFrames();
   clearResultFrames();
   app.lastGoodFrames.clear();
   app.mediaStatus = status;
@@ -657,7 +685,7 @@ function canUseWallAuthorization() {
   if (!app.authCheckFailed) return true;
   // A transient API outage can leave already authorized media playing briefly.
   return Boolean(app.wallRoom?.session || app.resultFrames.size ||
-    [...app.rehearsalFrames.values()].some(frame => frame.image));
+    [...app.cameraFrames.values()].some(frame => frame.image));
 }
 
 async function wallSession() {
@@ -689,6 +717,7 @@ async function wallSession() {
 async function ensureMedia() {
   if (!app.event || !app.state) return;
   if (!await wallSession()) return;
+  render();
   requestMissingResultFrames();
   if (app.event.mediaMode === 'rehearsal') {
     app.mediaStatus = 'Local rehearsal';
@@ -750,20 +779,23 @@ async function ensureMedia() {
   return attempt.pending;
 }
 
-function refreshRehearsalFrames() {
-  if (app.event?.mediaMode !== 'rehearsal' || !app.state || !app.wallAuthorized || phase() === 'result') return;
+function refreshCameraFrames() {
+  const mode = app.event?.mediaMode;
+  if (!['rehearsal', 'twilio'].includes(mode) || !app.state || !app.wallAuthorized || phase() === 'result') return;
   const heat = app.state.heat;
+  const fallback = mode === 'twilio';
   for (const player of roster()) {
     const { id } = player;
-    if (!canShowCamera(player) || !player.mediaConnected || !playerTile(id)) continue;
-    let frame = app.rehearsalFrames.get(id);
+    if (!canShowCamera(player) || !player.mediaConnected || !playerTile(id) || app.videoTracks.get(id)?.playing) continue;
+    let frame = app.cameraFrames.get(id);
     if (!frame) {
-      frame = { image: null, pending: null };
-      app.rehearsalFrames.set(id, frame);
+      frame = { image: null, pending: null, expiry: null, lastRequestedAt: -Infinity };
+      app.cameraFrames.set(id, frame);
     }
-    if (frame.pending) continue;
+    if (frame.pending || (fallback && Date.now() - frame.lastRequestedAt < snapshotInterval)) continue;
     const image = new Image();
     frame.pending = image;
+    frame.lastRequestedAt = Date.now();
     const finish = () => {
       if (frame.pending !== image) return false;
       clearTimeout(timeout);
@@ -774,18 +806,28 @@ function refreshRehearsalFrames() {
       if (finish()) image.removeAttribute('src');
     }, 4_000);
     image.onload = () => {
-      if (!finish() || app.rehearsalFrames.get(id) !== frame || !app.wallAuthorized ||
-          app.event?.mediaMode !== 'rehearsal' || app.state.heat !== heat ||
-          phase() === 'result' || !cameraPlayer(id)?.mediaConnected) return;
-      rememberPlayerFrame(id, image);
+      if (!finish() || app.cameraFrames.get(id) !== frame || !app.wallAuthorized ||
+          app.event?.mediaMode !== mode || app.state.heat !== heat ||
+          phase() === 'result' || !cameraPlayer(id)?.mediaConnected || app.videoTracks.get(id)?.playing) return;
       frame.image?.remove();
       frame.image = image;
-      image.classList.add('rehearsal-frame');
+      image.classList.add(fallback ? 'camera-snapshot' : 'rehearsal-frame');
       image.alt = '';
-      attachFeed(id, image, true);
+      attachFeed(id, image);
+      if (!fallback) {
+        rememberPlayerFrame(id, image);
+        return;
+      }
+      clearTimeout(frame.expiry);
+      frame.expiry = setTimeout(() => {
+        image.remove();
+        frame.image = null;
+        setTileCamera(id);
+      }, snapshotDisplayAge);
     };
     image.onerror = finish;
-    image.src = `${apiBase}/frame/${encodeURIComponent(id)}?t=${Date.now()}`;
+    const query = fallback ? `live=${encodeURIComponent(heat)}&` : '';
+    image.src = `${apiBase}/frame/${encodeURIComponent(id)}?${query}t=${frame.lastRequestedAt}`;
   }
 }
 
@@ -863,7 +905,7 @@ async function initialize() {
   setInterval(async () => {
     updateClock();
     maybeRefreshCountdown();
-    refreshRehearsalFrames();
+    refreshCameraFrames();
     rememberLiveFrames();
     sampleEvidence();
     if (Date.now() - app.lastPayloadAt > 12_000 &&
@@ -876,7 +918,7 @@ if ('ResizeObserver' in window) new ResizeObserver(layoutTiles).observe(field);
 else addEventListener('resize', layoutTiles);
 addEventListener('pagehide', () => {
   disconnectWall();
-  clearRehearsalFrames();
+  clearCameraFrames();
   clearResultFrames();
   app.lastGoodFrames.clear();
 });

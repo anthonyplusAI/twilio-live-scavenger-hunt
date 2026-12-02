@@ -172,3 +172,23 @@ test('stores only bounded JPEG frames in memory and expires them', () => {
   assert.equal(media.pruneFrames(), 1);
   assert.equal(media.getFrame('event-a', 'player-a'), null);
 });
+
+test('live frames remain scoped to the newest heat while unscoped evidence stays available', () => {
+  let now = 1_700_000_000_000;
+  const media = new MediaService({ env: {}, now: () => now });
+  const prior = Buffer.from([0xff, 0xd8, 0x01, 0xff, 0xd9]);
+  const fresh = Buffer.from([0xff, 0xd8, 0x02, 0xff, 0xd9]);
+  const evidence = Buffer.from([0xff, 0xd8, 0x03, 0xff, 0xd9]);
+
+  media.storeFrame(event.id, player.id, fresh, { heat: 4 });
+  media.storeFrame(event.id, player.id, prior, { heat: 3 });
+  media.storeFrame(event.id, player.id, evidence);
+
+  assert.equal(media.getFrame(event.id, player.id, { liveHeat: 3 }), null);
+  assert.deepEqual(media.getFrame(event.id, player.id, { liveHeat: 4 }), fresh);
+  assert.deepEqual(media.getFrame(event.id, player.id), evidence);
+
+  now += 4_001;
+  assert.equal(media.getFrame(event.id, player.id, { liveHeat: 4 }), null);
+  assert.deepEqual(media.getFrame(event.id, player.id), evidence);
+});

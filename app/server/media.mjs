@@ -4,6 +4,7 @@ import { ValidationError } from './config.mjs';
 
 const MAX_FRAME_BYTES = 150_000;
 const FRAME_TTL_MS = 15_000;
+const LIVE_FRAME_TTL_MS = 4_000;
 const ROOM_CACHE_MS = 60_000;
 const ROOM_PARTICIPANT_CAPACITY = 8; // Six players, the booth display, and one staff display.
 const DISPLAY_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -192,30 +193,38 @@ export class MediaService {
     return JSON.stringify([String(eventId), String(playerId)]);
   }
 
-  storeFrame(eventId, playerId, buffer) {
+  storeFrame(eventId, playerId, buffer, { heat = null } = {}) {
     const key = this._frameKey(eventId, playerId);
     if (!Buffer.isBuffer(buffer) || buffer.length < 4 || buffer.length > MAX_FRAME_BYTES || buffer[0] !== 0xff || buffer[1] !== 0xd8 || buffer.at(-2) !== 0xff || buffer.at(-1) !== 0xd9) {
       throw new ValidationError('Send one JPEG frame no larger than 150 KB.', 'invalid_frame');
     }
     this.pruneFrames();
-    const receivedAt = new Date(this.now()).toISOString();
-    this.frames.set(key, { buffer: Buffer.from(buffer), receivedAtMs: this.now() });
-    return { bytes: buffer.length, receivedAt };
+    const receivedAtMs = this.now();
+    const latest = { buffer: Buffer.from(buffer), receivedAtMs, heat };
+    const previousLive = this.frames.get(key)?.live;
+    // Wall evidence has no heat. A previous heat's upload may also finish after the current one.
+    const live = heat !== null && (!previousLive || heat >= previousLive.heat) ? latest : previousLive;
+    this.frames.set(key, { latest, live });
+    return { bytes: buffer.length, receivedAt: new Date(receivedAtMs).toISOString() };
   }
 
-  getFrame(eventId, playerId) {
+  getFrame(eventId, playerId, { liveHeat = null } = {}) {
     const key = this._frameKey(eventId, playerId);
-    const frame = this.frames.get(key);
-    if (!frame) return null;
-    if (this.now() - frame.receivedAtMs > FRAME_TTL_MS) { this.frames.delete(key); return null; }
+    const frames = this.frames.get(key);
+    if (!frames) return null;
+    const now = this.now();
+    if (now - frames.latest.receivedAtMs > FRAME_TTL_MS) { this.frames.delete(key); return null; }
+    if (liveHeat === null) return Buffer.from(frames.latest.buffer);
+    const frame = frames.live;
+    if (frame?.heat !== liveHeat || now - frame.receivedAtMs > LIVE_FRAME_TTL_MS) return null;
     return Buffer.from(frame.buffer);
   }
 
   pruneFrames(maxAgeMs = FRAME_TTL_MS) {
     const maxAge = Number.isFinite(maxAgeMs) && maxAgeMs >= 0 ? maxAgeMs : FRAME_TTL_MS;
     let removed = 0;
-    for (const [key, frame] of this.frames) {
-      if (this.now() - frame.receivedAtMs > maxAge) { this.frames.delete(key); removed += 1; }
+    for (const [key, { latest }] of this.frames) {
+      if (this.now() - latest.receivedAtMs > maxAge) { this.frames.delete(key); removed += 1; }
     }
     return removed;
   }
