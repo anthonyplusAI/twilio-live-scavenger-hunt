@@ -124,10 +124,10 @@ function voterCookie(req, res, secure) {
 
 class Limiter {
   constructor() { this.buckets = new Map(); }
-  check(key, limit, windowMs) {
-    const now = Date.now();
+  check(key, limit, windowMs, now = Date.now()) {
     const previous = this.buckets.get(key);
-    const current = previous && previous.until > now ? previous : { count: 0, until: now + windowMs };
+    const current = previous && previous.since + windowMs > now ? previous : { count: 0, since: now };
+    current.until = current.since + windowMs;
     current.count++;
     this.buckets.set(key, current);
     if (this.buckets.size > 10_000) {
@@ -599,14 +599,23 @@ export function createHttpServer({ store, engine, auth, media, judge, integratio
       if (method === 'GET' && tail === 'media-token') {
         auth.require(req.headers.cookie);
         if (url.searchParams.get('role') !== 'wall') throw new ValidationError('Choose the wall subscriber role.');
-        return json(res, 200, await media.wallToken(event, engine.snapshot(slug).state.heat));
+        return json(res, 200, await media.wallToken(event, engine.snapshot(slug).state.heat, url.searchParams.get('displayId')));
       }
       if (method === 'POST' && tail === 'evidence') {
         auth.require(req.headers.cookie, 'operator', req.headers['x-csrf-token'] || '');
-        limiter.check(`evidence:${slug}:${ip}`, 100, 60_000);
         const body = await readJson(req, BODY_LIMIT);
         if (typeof body.playerId !== 'string' || typeof body.imageBase64 !== 'string' || !/^[A-Za-z0-9+/]+={0,2}$/.test(body.imageBase64))
           throw new ValidationError('Send a player and JPEG evidence.', 'invalid_evidence');
+        const state = store.getRuntime(event.id);
+        if (['hunt', 'review'].includes(state?.phase) && state.lockedPlayerIds.includes(body.playerId)) {
+          const roster = store.listPlayers(event.id, state.heat)
+            .filter(player => player.slot != null && !['left', 'kicked'].includes(player.status));
+          // Allow arrival jitter while keeping all displays below the shared request budget.
+          const interval = 0.9 * Math.max(state.promptSnapshot?.judgeMode === 'ai-assisted' ? 2_800 : 1_400,
+            roster.length * 750);
+          limiter.check(`evidence-player:${state.heatId}:${body.playerId}`, 1, interval, engine.now());
+        }
+        limiter.check(`evidence:${slug}:${ip}`, 100, 60_000);
         const buffer = Buffer.from(body.imageBase64, 'base64');
         const receipt = media.storeFrame(event.id, body.playerId, buffer);
         const receiptAt = Date.parse(receipt.receivedAt);

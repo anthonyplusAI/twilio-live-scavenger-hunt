@@ -72,7 +72,7 @@ const app = {
   resultReleaseTimer: null,
   resultCameraStopAt: null,
   frameTimer: null,
-  frameBusy: false,
+  frameUpload: null,
   error: '',
   connection: 'connecting',
   leadIntent: 'guide',
@@ -202,8 +202,8 @@ function cameraMovedToAnotherTab() {
   render(true);
 }
 
-async function request(path, { method = 'GET', body, auth = false, headers = {}, keepalive = false } = {}) {
-  const options = { method, headers: { ...headers }, credentials: 'same-origin', keepalive };
+async function request(path, { method = 'GET', body, auth = false, headers = {}, keepalive = false, signal } = {}) {
+  const options = { method, headers: { ...headers }, credentials: 'same-origin', keepalive, signal };
   if (auth && app.token) options.headers.Authorization = `Bearer ${app.token}`;
   if (body !== undefined) {
     if (body instanceof Blob) {
@@ -225,6 +225,20 @@ async function request(path, { method = 'GET', body, auth = false, headers = {},
     throw error;
   }
   return value;
+}
+
+async function requestMedia(path, method, timeoutMs) {
+  const controller = new AbortController();
+  const deadline = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await request(path, { method, auth: true, signal: controller.signal });
+    if (!controller.signal.aborted) return response;
+  } catch (error) {
+    if (!controller.signal.aborted) throw error;
+  } finally { clearTimeout(deadline); }
+  const error = new Error('The booth did not respond. Tap Retry connection.');
+  error.code = 'media_request_timeout';
+  throw error;
 }
 
 function activity(type, properties = {}) {
@@ -259,6 +273,7 @@ function applyState(payload) {
   const previousResultRevision = Number(app.state?.resultRevision || 0);
   const freshCompletedResult = payload.player?.completedResult;
   const hadSlot = hasSlot();
+  const hadMediaConfirmation = rosterPlayer()?.mediaConnected;
   const previousQueueCount = app.state?.queuedCount;
   if (payload.serverTime) app.serverOffset = new Date(payload.serverTime).getTime() - Date.now();
   if (payload.event) app.event = payload.event;
@@ -276,7 +291,10 @@ function applyState(payload) {
     if (!hasSlot() && (app.media || app.camera)) releaseMedia(true);
     if (!app.restoring && !hadSlot && hasSlot() && !app.camera && phase() !== 'result')
       void reconnectCamera().catch(showError);
-    if (hasSlot() && !app.outcome && app.camera && !app.media && phase() !== 'result') ensureMediaReady().catch(showError);
+    const confirmedInLobby = !hadMediaConfirmation && roster?.mediaConnected &&
+      app.player.status === 'joined' && phase() === 'lobby' && cameraOnline();
+    if (hasSlot() && !app.outcome && app.camera && phase() !== 'result' && (!app.media || confirmedInLobby))
+      ensureMediaReady().catch(showError);
     if (phase() === 'result' && hasSlot() && (!app.outcome || app.outcome.heat < app.state.heat)) {
       setReplayPending(false);
       app.replayExpired = false;
@@ -712,7 +730,7 @@ function render(force = false) {
   } else if (view === 'waiting') {
     const slot = rosterPlayer()?.slot ?? app.player?.slot;
     const needsReady = app.player?.status === 'joined';
-    screen.innerHTML = `<p class="eyebrow">03 / Your spot is set</p><h1 class="hero">${paused ? 'BOOTH<br><em>PAUSED.</em>' : 'READY<br><em>TO GO.</em>'}</h1>${preview()}<div class="status">SLOT ${pad(slot)} · ${app.state.readyCount || 0} READY</div><p class="caption" data-join-status>${joinStatusText()}</p><p class="caption">${cameraOnline() ? paused ? 'Your camera is connected. Keep this page open until staff resume.' : needsReady ? 'Your camera is connected. Waiting for booth confirmation…' : 'You are live on the arena wall. The clue appears at GO.' : app.camera ? 'Connecting your camera to the arena…' : 'Your spot is open. Turn your camera back on to play.'}</p>${cameraHelpMarkup()}<p class="error" role="alert">${escapeHtml(app.error)}</p>${cameraOnline() && !needsReady ? '' : `<div class="actions">${button(app.camera ? 'RETRY CONNECTION' : app.cameraHelp === 'another-tab' ? 'USE CAMERA HERE' : 'RECONNECT CAMERA', 'retry-media', true, !!app.mediaBusy)}</div>`}`;
+    screen.innerHTML = `<p class="eyebrow">03 / Your spot is set</p><h1 class="hero">${paused ? 'BOOTH<br><em>PAUSED.</em>' : 'READY<br><em>TO GO.</em>'}</h1>${preview()}<div class="status">SLOT ${pad(slot)} · ${app.state.readyCount || 0} READY</div><p class="caption" data-join-status>${joinStatusText()}</p><p class="caption">${cameraOnline() ? paused ? 'Your camera is connected. Keep this page open until staff resume.' : needsReady ? 'Your camera is connected. Waiting for booth confirmation…' : 'Your camera is connected. The clue appears at GO.' : app.camera ? 'Connecting your camera to the arena…' : 'Your spot is open. Turn your camera back on to play.'}</p>${cameraHelpMarkup()}<p class="error" role="alert">${escapeHtml(app.error)}</p>${cameraOnline() && !needsReady ? '' : `<div class="actions">${button(app.camera ? 'RETRY CONNECTION' : app.cameraHelp === 'another-tab' ? 'USE CAMERA HERE' : 'RECONNECT CAMERA', 'retry-media', true, !!app.mediaBusy)}</div>`}`;
   } else if (view === 'countdown') {
     screen.innerHTML = paused
       ? `<p class="eyebrow">Heat ${pad(app.state.heat)} · Booth paused</p><div class="result-mark countdown-figure" aria-hidden="true">Ⅱ</div><h1 class="hero sealed-title">HEAT<br><em>PAUSED.</em></h1><p class="sub">The sealed countdown resumes when staff are ready. Tap Keep my spot if we check in.</p>${cameraOnline() ? '' : `<button type="button" class="hunt-reconnect" data-action="retry-media">Reconnect camera ↗</button>${cameraHelpMarkup()}`}`
@@ -952,19 +970,26 @@ function frameBlob(quality = 0.52, maxWidth = 360) {
 }
 
 async function uploadFrame() {
-  if (app.frameBusy || !app.token || !app.camera || !hasSlot() ||
+  if (app.frameUpload || !app.token || !app.camera || !hasSlot() ||
     (app.mediaMode === 'twilio' && !app.mediaLinkUp)) return;
   if (!['lobby', 'countdown', 'locked', 'hunt', 'active', 'review', 'judging'].includes(phase())) return;
-  app.frameBusy = true;
+  const upload = new AbortController();
+  app.frameUpload = upload;
+  const expired = new Promise(resolve => upload.signal.addEventListener('abort', () => resolve(null), { once: true }));
+  const deadline = setTimeout(() => upload.abort(), 5_000);
   try {
-    let blob = await frameBlob();
-    if (blob?.size > 150_000) blob = await frameBlob(0.36, 260);
-    if (blob?.size && blob.size <= 150_000 && app.camera &&
+    let blob = await Promise.race([frameBlob(), expired]);
+    if (blob?.size > 150_000 && !upload.signal.aborted)
+      blob = await Promise.race([frameBlob(0.36, 260), expired]);
+    if (!upload.signal.aborted && blob?.size && blob.size <= 150_000 && app.camera && hasSlot() &&
       (app.mediaMode !== 'twilio' || app.mediaLinkUp))
-      await request('/frame', { method: 'POST', body: blob, auth: true });
+      await request('/frame', { method: 'POST', body: blob, auth: true, signal: upload.signal });
   } catch (error) {
     if (error.status === 401) await reconcileAfterUnauthorized();
-  } finally { app.frameBusy = false; }
+  } finally {
+    clearTimeout(deadline);
+    if (app.frameUpload === upload) app.frameUpload = null;
+  }
 }
 
 async function ensureMediaReady() {
@@ -978,7 +1003,7 @@ async function ensureMediaReady() {
   const generation = app.mediaGeneration;
   app.mediaBusy = (async () => {
     if (!app.media) {
-      const data = await request('/media-token', { auth: true });
+      const data = await requestMedia('/media-token', 'GET', 10_000);
       if (generation !== app.mediaGeneration) return;
       app.mediaMode = data.mode;
       if (data.mode === 'twilio') {
@@ -1015,6 +1040,7 @@ async function ensureMediaReady() {
             startFrameTimer(1600);
             app.error = '';
             render(true);
+            ensureMediaReady().catch(showError);
           },
         });
         if (generation !== app.mediaGeneration || disconnected) {
@@ -1023,16 +1049,16 @@ async function ensureMediaReady() {
         }
         app.media = connection;
         app.mediaLinkUp = linkUp;
-        // Low-rate transient snapshots keep vision judging available if the wall
-        // browser reconnects or has not been authenticated yet.
+        // Evidence uploads run independently of the live room and its readiness.
         if (linkUp) {
-          await uploadFrame();
-          if (generation === app.mediaGeneration && app.media && app.mediaLinkUp) startFrameTimer(1600);
+          startFrameTimer(1600);
+          void uploadFrame();
         }
       } else if (data.mode === 'rehearsal') {
         app.media = { disconnect() {} };
         app.mediaLinkUp = true;
         await uploadFrame();
+        if (generation !== app.mediaGeneration) return;
         startFrameTimer(800);
       } else {
         throw new Error('The booth has not configured a video mode yet.');
@@ -1040,30 +1066,36 @@ async function ensureMediaReady() {
     }
     app.error = app.mediaLinkUp ? '' : 'Video reconnecting…';
     render(true);
-    if (generation !== app.mediaGeneration || app.player?.status !== 'joined' || phase() !== 'lobby') return;
     // The signed Video callback may arrive after the SDK connects. Give it
     // time without tearing down an otherwise healthy room connection.
     const readyDeadline = Date.now() + (app.mediaMode === 'twilio' ? 15_000 : 0);
-    while (true) {
+    while (generation === app.mediaGeneration && cameraOnline() && hasSlot() &&
+      app.player?.status === 'joined' && phase() === 'lobby') {
+      const hadConfirmation = rosterPlayer()?.mediaConnected;
       try {
-        const response = await request('/ready', { method: 'POST', auth: true });
+        const response = await requestMedia('/ready', 'POST', 5_000);
+        if (generation !== app.mediaGeneration) return;
         if (response.player) applyPrivatePlayer(response.player);
         if (response.state) applyState({ state: response.state });
         render(true);
         return;
       } catch (error) {
+        if (generation !== app.mediaGeneration) return;
         if (error.status === 401) { await reconcileAfterUnauthorized(); return; }
-        if (error.code !== 'media_required') throw error;
+        if (app.player?.status !== 'joined' || phase() !== 'lobby' || !hasSlot()) return;
+        const needsConfirmation = error.code === 'media_required';
+        if ((needsConfirmation || error.code === 'media_request_timeout') &&
+          !hadConfirmation && rosterPlayer()?.mediaConnected) continue;
+        if (!needsConfirmation) throw error;
         if (Date.now() >= readyDeadline) {
-          const delayed = new Error('Your video is connected, but the booth has not confirmed it yet. Tap Retry connection.');
-          delayed.keepMedia = true;
-          throw delayed;
+          throw new Error('Your video is connected, but the booth has not confirmed it yet. Tap Retry connection.');
         }
         await new Promise(resolve => setTimeout(resolve, 650));
       }
     }
   })().catch(error => {
-    if (!error.keepMedia && generation === app.mediaGeneration) releaseMedia(false);
+    if (generation !== app.mediaGeneration) return;
+    if (!app.media) releaseMedia(false);
     throw error;
   }).finally(() => {
     if (app.mediaBusyGeneration !== generation) return;
@@ -1078,6 +1110,8 @@ async function ensureMediaReady() {
 function stopFrameTimer() {
   if (app.frameTimer) clearInterval(app.frameTimer);
   app.frameTimer = null;
+  app.frameUpload?.abort();
+  app.frameUpload = null;
 }
 
 function startFrameTimer(intervalMs) {

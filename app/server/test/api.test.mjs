@@ -947,6 +947,19 @@ test('camera snapshots are available to a signed-in wall but not to an anonymous
   } finally { await app.close(); }
 });
 
+test('the wall media token endpoint accepts a display UUID from an authenticated operator', async () => {
+  const app = await fixture();
+  try {
+    const path = `/api/admin/e/${app.event.slug}/media-token?role=wall`;
+    const id = 'cdaa3395-a6fa-46de-8978-18e86e407fc7';
+    assert.equal((await app.request(`${path}&displayId=${id}`)).response.status, 401);
+    const { cookie } = await app.login('operator', 'operator-password-123');
+    assert.equal((await app.request(`${path}&displayId=${id}`, { cookie })).response.status, 200);
+    assert.equal((await app.request(`${path}&displayId=invalid`, { cookie })).response.status, 400);
+    assert.equal((await app.request(path, { cookie })).response.status, 200);
+  } finally { await app.close(); }
+});
+
 test('phone and operator evidence routes identify their sources to the judge', async () => {
   const sources = [];
   const app = await fixture({}, { onJudgeSubmit: args => sources.push(args.source) });
@@ -964,6 +977,44 @@ test('phone and operator evidence routes identify their sources to the judge', a
     });
     assert.equal(wall.response.status, 200);
     assert.deepEqual(sources, ['phone', 'wall']);
+  } finally { await app.close(); }
+});
+
+test('two arena displays share one fallback evidence cadence per player', async () => {
+  const samples = [];
+  const app = await fixture({ startMode: 'manual' }, { onJudgeSubmit: sample => samples.push(sample) });
+  try {
+    const players = [];
+    for (let index = 1; index <= 6; index += 1) {
+      const player = await app.join(`Camera ${index}`);
+      assert.equal((await app.ready(player)).response.status, 200);
+      players.push(player);
+    }
+    const [first, second, ...leavers] = players;
+    app.engine.command(app.event.slug, 'start', {}, { id: 'operator' });
+    app.now += 3_000;
+    app.engine.tickAll();
+    assert.equal(app.engine.snapshot(app.event.slug).state.phase, 'hunt');
+
+    const main = await app.login();
+    const staff = await app.login('operator', 'operator-password-123');
+    const path = `/api/admin/e/${app.event.slug}/evidence`;
+    const send = (session, player) => app.request(path, {
+      method: 'POST', cookie: session.cookie, csrf: session.csrf,
+      body: { playerId: player.player.id, imageBase64: '/9j/2Q==' },
+    });
+    assert.equal((await send(main, first)).response.status, 200);
+    app.now += 600;
+    const duplicate = await send(staff, first);
+    assert.equal(duplicate.response.status, 429);
+    assert.equal(duplicate.value.code, 'rate_limited');
+    assert.equal((await send(staff, second)).response.status, 200);
+    assert.equal(samples.length, 2);
+    for (const player of leavers) app.engine.leave(app.event.slug, player.token);
+    // An AI sample arriving 200ms before the new two-player cadence is still usable.
+    app.now += 2_000;
+    assert.equal((await send(staff, first)).response.status, 200);
+    assert.equal(samples.length, 3);
   } finally { await app.close(); }
 });
 

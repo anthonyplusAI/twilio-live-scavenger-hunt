@@ -103,7 +103,11 @@ Set a public HTTPS `PUBLIC_BASE_URL`, then add `TWILIO_ACCOUNT_SID`, `TWILIO_API
 
 The server creates one unrecorded **Group Room** per event heat, issues room-scoped player and wall tokens, and configures the Room callback at `PUBLIC_BASE_URL/webhooks/twilio/video`. No account-wide Video webhook needs manual setup. `TWILIO_AUTH_TOKEN` validates the callback signature. Video tracks are not recorded by this app; evidence JPEGs are kept in memory briefly and never written to SQLite.
 
-Run the operator **Preflight** view and test with at least two real phones and the intended arena display. The Video Room and JavaScript client follow [Twilio's Rooms API](https://www.twilio.com/docs/video/api/rooms-resource), [access token guide](https://www.twilio.com/docs/video/tutorials/user-identity-access-tokens), and [status callback guide](https://www.twilio.com/docs/video/api/status-callbacks).
+Each signed-in arena page gets its own room identity. New rooms have space for the main display, one staff display, and up to six players. After upgrading, test in a new heat room to pick up the added display slot.
+
+Run operator **Preflight** on the venue network. With two real phones, check the preview, tap **Go live**, and confirm that both tiles show moving video on the intended arena display and both phones become ready. Open a second signed-in arena tab and verify the main display keeps playing. Briefly disconnect a phone and verify its tile recovers when the phone reconnects.
+
+If the preview works and the arena says **Sign in for video**, sign in from the browser profile running the arena. If the arena shows a playing feed while the phone waits for booth confirmation, check the Room's signed status callback and the configured public URL. If a signed-in arena still shows a camera placeholder after **Go live**, repeat the test with that phone on cellular to help isolate the venue network. [Twilio status callbacks](https://www.twilio.com/docs/video/api/status-callbacks) · [Twilio firewall and network configuration](https://www.twilio.com/docs/video/ip-addresses)
 
 ## 5. Add SMS or WhatsApp audience ballots
 
