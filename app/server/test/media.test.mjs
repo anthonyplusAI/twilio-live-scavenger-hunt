@@ -96,6 +96,7 @@ test('creates one unrecorded Group Room and issues room scoped player and wall t
   assert.deepEqual(client.creates[0], {
     uniqueName: roomName,
     type: 'group',
+    mediaRegion: 'gll',
     maxParticipants: 8,
     recordParticipantsOnConnect: false,
     statusCallback: 'https://booth.example/webhooks/twilio/video',

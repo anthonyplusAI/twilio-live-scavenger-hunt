@@ -93,6 +93,7 @@ export class MediaService {
     const options = {
       uniqueName: name,
       type: 'group',
+      mediaRegion: 'gll',
       // A live event can increase maxPlayers after this Room is created.
       // Reserve the app's full six-player limit; joining still follows event.maxPlayers.
       maxParticipants: ROOM_PARTICIPANT_CAPACITY,

@@ -51,9 +51,6 @@ const app = {
   consent: false,
   camera: null,
   cameraVideo: null,
-  cameraInput: null,
-  cameraCanvas: null,
-  cameraDrawTimer: null,
   cameraFacing: 'user',
   cameraBusy: false,
   cameraHelp: '',
@@ -819,36 +816,28 @@ async function cameraDimensions(video) {
   return Boolean(video.videoWidth && video.videoHeight);
 }
 
-function portraitStream(raw, video) {
-  if (video.videoWidth <= video.videoHeight) return { stream: raw, canvas: null, timer: null };
-  if (!HTMLCanvasElement.prototype.captureStream)
-    return { stream: raw, canvas: null, timer: null };
-  const canvas = document.createElement('canvas');
-  canvas.width = 540;
-  canvas.height = 960;
-  const context = canvas.getContext('2d', { alpha: false });
-  if (!context) return { stream: raw, canvas: null, timer: null };
-  context.fillStyle = '#06132c';
-  const draw = () => {
-    if (video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return;
-    const sourceWidth = video.videoWidth;
-    const sourceHeight = video.videoHeight;
-    if (!sourceWidth || !sourceHeight) return;
-    const scale = Math.min(canvas.width / sourceWidth, canvas.height / sourceHeight);
-    const width = sourceWidth * scale;
-    const height = sourceHeight * scale;
-    context.fillRect(0, 0, canvas.width, canvas.height);
-    context.drawImage(video, 0, 0, sourceWidth, sourceHeight,
-      (canvas.width - width) / 2, (canvas.height - height) / 2, width, height);
-  };
-  draw();
-  const timer = setInterval(draw, 1000 / 24);
-  try {
-    return { stream: canvas.captureStream(24), canvas, timer };
-  } catch {
-    clearInterval(timer);
-    return { stream: raw, canvas: null, timer: null };
-  }
+let videoClientPromise = null;
+let videoClientRetry = 0;
+
+function loadVideoClient() {
+  if (videoClientPromise) return videoClientPromise;
+  // A failed module URL can stay cached for the lifetime of this document.
+  const path = '/vendor/video-client.js';
+  const url = videoClientRetry ? `${path}?retry=${videoClientRetry}` : path;
+  let timer;
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error('Video did not load in time. Tap Retry connection.')), 10_000);
+  });
+  videoClientPromise = Promise.race([import(url), deadline]).catch(error => {
+    videoClientPromise = null;
+    videoClientRetry += 1;
+    throw error;
+  }).finally(() => clearTimeout(timer));
+  return videoClientPromise;
+}
+
+function warmVideoClient() {
+  if (app.event?.mediaMode === 'twilio') void loadVideoClient().catch(() => {});
 }
 
 async function enableCamera({ takeOver = false } = {}) {
@@ -894,6 +883,7 @@ async function enableCamera({ takeOver = false } = {}) {
         ? 'Camera access is blocked. Change this site’s camera permission, then tap Try camera again.'
         : 'The camera could not start. Check your device and try again.');
     }
+    warmVideoClient();
     const source = document.createElement('video');
     source.muted = true;
     source.autoplay = true;
@@ -902,13 +892,11 @@ async function enableCamera({ takeOver = false } = {}) {
     source.className = 'capture-source';
     document.body.append(source);
     source.play().catch(() => {});
-    let portrait;
     try {
       if (!await cameraDimensions(source)) throw new Error('Camera preview did not start. Try enabling it again.');
       const actualFacing = raw.getVideoTracks()[0]?.getSettings?.()?.facingMode;
       if (['user', 'environment'].includes(actualFacing) && actualFacing !== app.cameraFacing)
         throw new Error(`${app.cameraFacing === 'environment' ? 'Rear' : 'Front'} camera is unavailable on this device.`);
-      portrait = portraitStream(raw, source);
     } catch (error) {
       raw.getTracks().forEach(track => track.stop());
       source.remove();
@@ -916,14 +904,11 @@ async function enableCamera({ takeOver = false } = {}) {
       activity('camera_failed');
       throw error;
     }
-    app.cameraInput = raw;
-    app.camera = portrait.stream;
+    app.camera = raw;
     app.cameraVideo = source;
-    app.cameraCanvas = portrait.canvas;
-    app.cameraDrawTimer = portrait.timer;
     app.cameraHelp = '';
     raw.getVideoTracks()[0]?.addEventListener('ended', () => {
-      if (app.cameraInput !== raw) return;
+      if (app.camera !== raw) return;
       app.error = 'Your camera stopped. Reconnect it to keep playing.';
       releaseMedia(true);
       render(true);
@@ -956,10 +941,9 @@ async function switchCamera() {
 
 function frameBlob(quality = 0.52, maxWidth = 360) {
   return new Promise(resolve => {
-    const source = app.cameraVideo?.videoWidth && app.cameraVideo?.videoHeight
-      ? app.cameraVideo : app.cameraCanvas;
-    const sourceWidth = source?.videoWidth || source?.width;
-    const sourceHeight = source?.videoHeight || source?.height;
+    const source = app.cameraVideo;
+    const sourceWidth = source?.videoWidth;
+    const sourceHeight = source?.videoHeight;
     if (!sourceWidth || !sourceHeight) return resolve(null);
     const canvas = document.createElement('canvas');
     canvas.width = Math.min(maxWidth, sourceWidth);
@@ -1007,12 +991,13 @@ async function ensureMediaReady() {
   const generation = app.mediaGeneration;
   app.mediaBusy = (async () => {
     if (!app.media) {
+      warmVideoClient();
       const data = await requestMedia('/media-token', 'GET', 10_000);
       if (generation !== app.mediaGeneration) return;
       app.mediaMode = data.mode;
       if (data.mode === 'twilio') {
         if (!data.token || !data.roomName) throw new Error('Twilio Video is not ready for this heat. Ask the booth team for help.');
-        const sdk = await import('/vendor/video-client.js');
+        const sdk = await loadVideoClient();
         if (generation !== app.mediaGeneration) return;
         let linkUp = true;
         let disconnected = false;
@@ -1133,13 +1118,8 @@ function releaseMedia(stopCamera) {
   app.media = null;
   if (stopCamera) {
     app.resultCameraStopAt = null;
-    if (app.cameraDrawTimer) clearInterval(app.cameraDrawTimer);
-    app.cameraDrawTimer = null;
     app.camera?.getTracks().forEach(track => track.stop());
-    app.cameraInput?.getTracks().forEach(track => track.stop());
     app.camera = null;
-    app.cameraInput = null;
-    app.cameraCanvas = null;
     app.cameraVideo?.remove();
     app.cameraVideo = null;
     releaseCameraLease();

@@ -16,6 +16,8 @@ const countdownRetryDelays = [350, 700, 1_400, 2_800, 2_800];
 const wallAuthMaxAge = 15_000;
 const snapshotInterval = 1_400;
 const snapshotDisplayAge = 5_000;
+const liveFrameHold = 1_200;
+const wallRetryDelays = [750, 1_500, 3_000, 5_000];
 const displayId = globalThis.crypto?.randomUUID?.();
 
 const app = {
@@ -37,6 +39,10 @@ const app = {
   connected: false,
   mediaStatus: 'Connecting',
   wallRoom: null,
+  wallRetryTimer: null,
+  wallRetryCount: 0,
+  videoClient: null,
+  videoClientRetries: 0,
   videoTracks: new Map(),
   cameraFrames: new Map(),
   evidenceSent: new Map(),
@@ -48,7 +54,6 @@ const app = {
   authCheckFailed: false,
   lastAuthCheckAt: 0,
   authBusy: null,
-  tileSignature: '',
   renderSignature: '',
   previousPhase: null,
   previousCountdown: null,
@@ -94,6 +99,24 @@ async function fetchWallJson(url) {
   } finally {
     clearTimeout(timeout);
   }
+}
+
+function loadWallVideoClient() {
+  if (app.videoClient) return app.videoClient;
+  // Browsers can cache a failed module load for the lifetime of the page.
+  const query = app.videoClientRetries ? `?retry=${app.videoClientRetries}` : '';
+  let timeout;
+  const deadline = new Promise((_, reject) => {
+    timeout = setTimeout(() => reject(new Error('The wall video player took too long to load.')), 10_000);
+  });
+  app.videoClient = Promise.race([import(`/vendor/video-client.js${query}`), deadline])
+    .catch(error => {
+      app.videoClient = null;
+      app.videoClientRetries += 1;
+      throw error;
+    })
+    .finally(() => clearTimeout(timeout));
+  return app.videoClient;
 }
 
 function countdownDeadline() {
@@ -143,8 +166,12 @@ function maybeRefreshCountdown() {
 function refreshSnapshot() {
   if (app.snapshotRequest) return app.snapshotRequest;
   app.lastSnapshotAttemptAt = Date.now();
-  app.snapshotRequest = fetchJson(apiBase)
-    .then(payload => { applyState(payload); return true; })
+  app.snapshotRequest = fetchWallJson(apiBase)
+    .then(payload => {
+      if (!payload?.state) return false;
+      applyState(payload);
+      return true;
+    })
     .catch(() => { app.connected = false; return false; })
     .finally(() => { app.snapshotRequest = null; });
   return app.snapshotRequest;
@@ -294,6 +321,7 @@ function applyState(payload) {
   const previousPlayers = roster().filter(canShowCamera);
   const modeChanged = payload.event && app.event && payload.event.mediaMode !== app.event.mediaMode;
   if (app.state && (nextHeat !== app.state.heat || modeChanged)) {
+    clearWallRetry();
     disconnectWall();
     clearCameraFrames();
     app.lastGoodFrames.clear();
@@ -478,15 +506,31 @@ function renderTiles() {
     const empty = slots.indexOf(null);
     if (empty >= 0) slots[empty] = player;
   }
-  const signature = JSON.stringify({
-    heat: app.state.heat, phase: phase(), winners: winnerIds(), wallAuthorized: app.wallAuthorized,
-    slots: slots.map(player => player && [player.id, player.alias, player.status, player.slot]),
-  });
-  if (signature === app.tileSignature) { layoutTiles(); return; }
-  app.tileSignature = signature;
+  const currentTiles = [...players.children];
+  const currentWinners = winnerIds();
+  const result = phase() === 'result';
+  let template;
   players.dataset.slots = String(count);
-  players.innerHTML = slots.map((player, index) => tileMarkup(player, player?.slot || index + 1, !!player && winnerIds().includes(player.id), index)).join('');
-  if (phase() === 'result') {
+  slots.forEach((player, index) => {
+    const slot = player?.slot || index + 1;
+    const winner = Boolean(player && currentWinners.includes(player.id));
+    const key = JSON.stringify([
+      app.state.heat, player?.id, player?.alias, slot, app.wallAuthorized,
+      result, winner, result ? currentWinners.length : 0,
+      previewMode ? player?.status : null, previewMode ? player?.mediaConnected : null,
+    ]);
+    const current = currentTiles[index];
+    // Keep playing media mounted as other slots and game statuses change.
+    if (current?.dataset.renderKey === key) return;
+    template ??= document.createElement('template');
+    template.innerHTML = tileMarkup(player, slot, winner, index);
+    const tile = template.content.firstElementChild;
+    tile.dataset.renderKey = key;
+    if (current) current.replaceWith(tile);
+    else players.append(tile);
+  });
+  for (const tile of currentTiles.slice(count)) tile.remove();
+  if (result) {
     for (const [id, source] of app.resultFrames) showResultFrame(id, source);
   } else {
     for (const [id, track] of app.videoTracks) attachTrack(id, track);
@@ -585,10 +629,15 @@ function playerTile(id) {
   return [...players.children].find(child => child.dataset.playerId === id);
 }
 
+function hasVideoPicture(id) {
+  const entry = app.videoTracks.get(id);
+  return Boolean(entry?.playing || entry?.stallTimer);
+}
+
 function setTileCamera(id) {
   const tile = playerTile(id);
   if (!tile || phase() === 'result') return;
-  const label = app.videoTracks.get(id)?.playing ? 'Live' : app.cameraFrames.get(id)?.image ? frameStatus() : '';
+  const label = hasVideoPicture(id) ? 'Live' : app.cameraFrames.get(id)?.image ? frameStatus() : '';
   tile.classList.toggle('is-live', Boolean(label));
   tile.classList.toggle('is-snapshot', label === 'Snapshots');
   tile.querySelector('.tile-state').textContent = label || cameraIdleStatus();
@@ -617,10 +666,21 @@ function addTrack(id, element) {
   if (app.videoTracks.get(id)?.element === element) return;
   removeTrack(id);
   const listeners = new AbortController();
-  const entry = { element, playing: false, listeners };
+  const entry = { element, playing: false, stallTimer: null, listeners };
   app.videoTracks.set(id, entry);
 
   const updatePlayback = event => {
+    if (event.type === 'waiting') {
+      if (entry.playing && entry.stallTimer === null) {
+        entry.stallTimer = setTimeout(() => {
+          entry.stallTimer = null;
+          setTileCamera(id);
+        }, liveFrameHold);
+      }
+    } else {
+      clearTimeout(entry.stallTimer);
+      entry.stallTimer = null;
+    }
     entry.playing = event.type === 'playing';
     if (entry.playing) {
       removeCameraFrame(id);
@@ -637,8 +697,9 @@ function addTrack(id, element) {
 function removeTrack(id) {
   const entry = app.videoTracks.get(id);
   if (!entry) return;
-  const { element, playing, listeners } = entry;
-  if (playing) rememberPlayerFrame(id, element, true);
+  const { element, stallTimer, listeners } = entry;
+  if (hasVideoPicture(id)) rememberPlayerFrame(id, element, true);
+  clearTimeout(stallTimer);
   listeners.abort();
   element.remove();
   app.videoTracks.delete(id);
@@ -651,6 +712,22 @@ function disconnectWall() {
   for (const id of app.videoTracks.keys()) removeTrack(id);
   app.evidenceSent.clear();
   room?.session?.disconnect();
+}
+
+function clearWallRetry() {
+  clearTimeout(app.wallRetryTimer);
+  app.wallRetryTimer = null;
+  app.wallRetryCount = 0;
+}
+
+function scheduleWallRetry() {
+  if (app.wallRetryTimer !== null) return;
+  const delay = wallRetryDelays[Math.min(app.wallRetryCount, wallRetryDelays.length - 1)];
+  app.wallRetryCount += 1;
+  app.wallRetryTimer = setTimeout(() => {
+    app.wallRetryTimer = null;
+    ensureMedia().catch(() => {});
+  }, delay);
 }
 
 function removeCameraFrame(id) {
@@ -672,6 +749,7 @@ function revokeWallAuthorization(status) {
   app.wallAuthorized = false;
   app.wallAuthUntil = 0;
   app.csrfToken = null;
+  clearWallRetry();
   disconnectWall();
   clearCameraFrames();
   clearResultFrames();
@@ -730,18 +808,19 @@ async function ensureMedia() {
     return;
   }
   if (app.wallRoom) return app.wallRoom.pending;
-  if (app.authCheckFailed) return;
+  if (app.authCheckFailed || app.wallRetryTimer !== null) return;
   const attempt = { heat: app.state.heat, session: null, pending: null };
   app.wallRoom = attempt;
   const currentRoom = () => app.wallRoom === attempt && app.wallAuthorized &&
     app.state.heat === attempt.heat && app.event.mediaMode === 'twilio';
   attempt.pending = (async () => {
     const query = displayId ? `role=wall&displayId=${displayId}` : 'role=wall';
-    const data = await fetchWallJson(`${adminBase}/media-token?${query}`);
+    const [data, sdk] = await Promise.all([
+      fetchWallJson(`${adminBase}/media-token?${query}`),
+      loadWallVideoClient(),
+    ]);
     if (!currentRoom()) return;
     if (data.mode !== 'twilio' || !data.token || !data.roomName) throw new Error('The wall video room is not ready.');
-    const sdk = await import('/vendor/video-client.js');
-    if (!currentRoom()) return;
     const session = await sdk.connectWall({
       token: data.token,
       roomName: data.roomName,
@@ -758,6 +837,7 @@ async function ensureMedia() {
         attempt.session = null;
         disconnectWall();
         app.mediaStatus = 'Video reconnecting';
+        scheduleWallRetry();
         render();
       },
     });
@@ -766,12 +846,15 @@ async function ensureMedia() {
       return;
     }
     attempt.session = session;
+    clearWallRetry();
     app.mediaStatus = 'Twilio Video live';
     render();
   })().catch(error => {
     if (currentRoom()) {
       disconnectWall();
-      app.mediaStatus = error.status === 401 || error.status === 403 ? 'Sign in for video' : 'Video reconnecting';
+      const denied = error.status === 401 || error.status === 403;
+      app.mediaStatus = denied ? 'Sign in for video' : 'Video reconnecting';
+      if (!denied) scheduleWallRetry();
       render();
     }
     throw error;
@@ -786,7 +869,7 @@ function refreshCameraFrames() {
   const fallback = mode === 'twilio';
   for (const player of roster()) {
     const { id } = player;
-    if (!canShowCamera(player) || !player.mediaConnected || !playerTile(id) || app.videoTracks.get(id)?.playing) continue;
+    if (!canShowCamera(player) || !player.mediaConnected || !playerTile(id) || hasVideoPicture(id)) continue;
     let frame = app.cameraFrames.get(id);
     if (!frame) {
       frame = { image: null, pending: null, expiry: null, lastRequestedAt: -Infinity };
@@ -808,7 +891,7 @@ function refreshCameraFrames() {
     image.onload = () => {
       if (!finish() || app.cameraFrames.get(id) !== frame || !app.wallAuthorized ||
           app.event?.mediaMode !== mode || app.state.heat !== heat ||
-          phase() === 'result' || !cameraPlayer(id)?.mediaConnected || app.videoTracks.get(id)?.playing) return;
+          phase() === 'result' || !cameraPlayer(id)?.mediaConnected || hasVideoPicture(id)) return;
       frame.image?.remove();
       frame.image = image;
       image.classList.add(fallback ? 'camera-snapshot' : 'rehearsal-frame');
@@ -892,12 +975,6 @@ async function initialize() {
     render();
     return;
   }
-  if (!await refreshSnapshot()) {
-    app.mediaStatus = 'Arena reconnecting';
-    $('liveMark').textContent = app.mediaStatus;
-    setHeadline('STAND BY.');
-    $('subline').textContent = 'Connecting to the arena…';
-  }
   const stream = new EventSource(`${apiBase}/stream`);
   stream.addEventListener('state', event => { try { applyState(JSON.parse(event.data)); } catch {} });
   stream.onopen = () => { app.connected = true; };
@@ -912,11 +989,18 @@ async function initialize() {
         Date.now() - app.lastSnapshotAttemptAt > 5_000) void refreshSnapshot();
   }, 700);
   setInterval(() => ensureMedia().catch(() => {}), 7_000);
+  if (!await refreshSnapshot() && !app.state) {
+    app.mediaStatus = 'Arena reconnecting';
+    $('liveMark').textContent = app.mediaStatus;
+    setHeadline('STAND BY.');
+    $('subline').textContent = 'Connecting to the arena…';
+  }
 }
 
 if ('ResizeObserver' in window) new ResizeObserver(layoutTiles).observe(field);
 else addEventListener('resize', layoutTiles);
 addEventListener('pagehide', () => {
+  clearWallRetry();
   disconnectWall();
   clearCameraFrames();
   clearResultFrames();

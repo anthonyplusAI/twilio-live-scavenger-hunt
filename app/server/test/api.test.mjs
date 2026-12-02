@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import QRCode from 'qrcode';
 import { openDatabase } from '../db.mjs';
 import { GameEngine } from '../engine.mjs';
@@ -76,6 +77,26 @@ async function fixture(changes = {}, options = {}) {
     async close() { server.closeAllConnections?.(); await new Promise(resolve => server.close(resolve)); store.close(); },
   };
 }
+
+test('the Video client uses gzip when the browser accepts it', async t => {
+  const bundle = await readFile(new URL('../../public/vendor/video-client.js', import.meta.url), 'utf8')
+    .catch(error => { if (error.code === 'ENOENT') return null; throw error; });
+  if (bundle == null) return t.skip('Build the browser client to test bundle compression.');
+  const app = await fixture();
+  try {
+    const path = '/vendor/video-client.js';
+    const compressed = await app.request(path, { headers: { 'Accept-Encoding': 'gzip, br' } });
+    assert.equal(compressed.response.status, 200);
+    assert.equal(compressed.response.headers.get('content-encoding'), 'gzip');
+    assert.equal(compressed.response.headers.get('vary'), 'Accept-Encoding');
+    assert.ok(compressed.value === bundle);
+
+    const plain = await app.request(path, { headers: { 'Accept-Encoding': 'gzip;q=0, *;q=1' } });
+    assert.equal(plain.response.status, 200);
+    assert.equal(plain.response.headers.get('content-encoding'), null);
+    assert.ok(plain.value === bundle);
+  } finally { await app.close(); }
+});
 
 test('public HTML/API/SSE seal the clue through countdown, and concurrent clients get distinct slots', async () => {
   const app = await fixture({ minPlayers: 2, maxPlayers: 2, startMode: 'capacity' });

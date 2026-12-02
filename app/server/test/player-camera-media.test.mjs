@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
 const playerSource = readFileSync(new URL('../../public/player.js', import.meta.url), 'utf8')
-  .replace("import('/vendor/video-client.js')", 'Promise.resolve(videoClient)');
+  .replace(/\bimport\(/, 'loadFixtureSDK(');
 const turn = () => new Promise(setImmediate);
 const pendingUntilAbort = signal => new Promise((_, reject) => {
   signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
@@ -12,7 +12,7 @@ const pendingUntilAbort = signal => new Promise((_, reject) => {
 const testFrame = new Blob(['frame'], { type: 'image/jpeg' });
 
 function phone({ encodeFrame = send => send(testFrame), upload = async () => Response.json({ ok: true }),
-  respondReady, respondMediaToken } = {}) {
+  mediaMode = 'twilio', respondReady, respondMediaToken, importSDK } = {}) {
   const elements = new Map();
   const element = id => {
     if (!elements.has(id)) elements.set(id, {
@@ -23,6 +23,11 @@ function phone({ encodeFrame = send => send(testFrame), upload = async () => Res
     return elements.get(id);
   };
   const storage = { getItem() { return null; }, removeItem() {} };
+  const nativeTrack = { readyState: 'live', addEventListener() {}, stop() {} };
+  const nativeStream = { getVideoTracks: () => [nativeTrack], getTracks: () => [nativeTrack] };
+  let sdkLoads = 0;
+  let canvasCaptures = 0;
+  let publishedStream;
   let connections = 0;
   let disconnects = 0;
   let readyRequests = 0;
@@ -37,10 +42,19 @@ function phone({ encodeFrame = send => send(testFrame), upload = async () => Res
     document: {
       getElementById: element,
       querySelectorAll() { return []; },
-      createElement() {
-        return { getContext: () => ({ drawImage() {} }), toBlob: encodeFrame };
+      body: { append() {} },
+      createElement(kind) {
+        if (kind === 'video')
+          return { videoWidth: 1280, videoHeight: 720, readyState: 2, play: async () => {}, remove() {} };
+        return {
+          getContext: () => ({ fillRect() {}, drawImage() {} }), toBlob: encodeFrame,
+          captureStream() { canvasCaptures += 1; return {}; },
+        };
       },
     },
+    navigator: { mediaDevices: { getUserMedia: async () => nativeStream } },
+    HTMLCanvasElement: class { captureStream() {} },
+    HTMLMediaElement: { HAVE_CURRENT_DATA: 2 },
     window: { addEventListener() {} }, localStorage: storage, sessionStorage: storage,
     innerWidth: 390, innerHeight: 844,
     Date, Blob, AbortController, setTimeout, clearTimeout,
@@ -51,7 +65,7 @@ function phone({ encodeFrame = send => send(testFrame), upload = async () => Res
     clearInterval() {},
     async fetch(url, options) {
       if (url.endsWith('/media-token'))
-        return respondMediaToken?.(options) ?? Response.json({ mode: 'twilio', token: 'token', roomName: 'heat' });
+        return respondMediaToken?.(options) ?? Response.json({ mode: mediaMode, token: 'token', roomName: 'heat' });
       if (url.endsWith('/frame')) return upload(options);
       if (url.endsWith('/ready')) {
         readyRequests += 1;
@@ -62,23 +76,32 @@ function phone({ encodeFrame = send => send(testFrame), upload = async () => Res
       // The normal boot fetch is held while the test provides a lobby.
       return new Promise(() => {});
     },
-    videoClient: {
-      async connectPlayer() {
-        connections += 1;
-        return { disconnect() { disconnects += 1; } };
-      },
+    async loadFixtureSDK(url) {
+      sdkLoads += 1;
+      await importSDK?.(url);
+      return {
+        async connectPlayer({ stream }) {
+          publishedStream = stream;
+          connections += 1;
+          return { disconnect() { disconnects += 1; } };
+        },
+      };
     },
     lobby: state(false),
+    mediaMode,
   });
   vm.runInContext(playerSource, context);
-  vm.runInContext(`app.event = { name: 'Live Scavenger Hunt', mediaMode: 'twilio', leadCapture: { enabled: false } };
+  vm.runInContext(`app.event = { name: 'Live Scavenger Hunt', mediaMode, leadCapture: { enabled: false } };
     app.state = lobby; app.player = { ...lobby.roster[0], heat: 1 }; app.view = 'preview'; app.token = 'player-token';
     app.camera = {}; app.cameraVideo = { videoWidth: 540, videoHeight: 960 };`, context);
   return {
     goLive: () => vm.runInContext('goLive()', context),
+    captureCamera: () => vm.runInContext('app.camera = null; enableCamera()', context),
+    previewStream: () => element('camera').srcObject,
     retryConnection: () => vm.runInContext('ensureMediaReady()', context),
     html: () => element('screen').innerHTML,
     counts: () => ({ connections, disconnects, readyRequests }),
+    media: () => ({ sdkLoads, canvasCaptures, nativeStream, publishedStream }),
     tickUpload: () => uploadTick?.(),
     confirmMedia(status) {
       context.payload = { state: state(true, status) };
@@ -90,6 +113,85 @@ function phone({ encodeFrame = send => send(testFrame), upload = async () => Res
     },
   };
 }
+
+test('a cold Video SDK load overlaps the token request without starting the room early', async () => {
+  const { promise, resolve } = Promise.withResolvers();
+  const player = phone({ respondMediaToken: () => promise });
+  const goLive = player.goLive();
+  await turn();
+  try {
+    assert.equal(player.media().sdkLoads, 1);
+    assert.equal(player.counts().connections, 0);
+  } finally { resolve(Response.json({ mode: 'twilio', token: 'token', roomName: 'heat' })); }
+  await goLive;
+  assert.equal(player.counts().connections, 1);
+});
+
+test('camera permission warms Video in live mode without publishing or loading it in rehearsal', async () => {
+  for (const mediaMode of ['twilio', 'rehearsal']) {
+    const player = phone({ mediaMode });
+    await player.captureCamera();
+    assert.equal(player.media().sdkLoads, mediaMode === 'twilio' ? 1 : 0);
+    assert.equal(player.counts().connections, 0);
+    await player.goLive();
+    assert.equal(player.media().sdkLoads, mediaMode === 'twilio' ? 1 : 0);
+  }
+});
+
+test('Go live retries a failed SDK preload with a fresh module URL', async () => {
+  const firstImport = Promise.withResolvers();
+  const token = Promise.withResolvers();
+  const moduleMap = new Map();
+  const player = phone({
+    respondMediaToken: () => token.promise,
+    importSDK(url) {
+      // Browsers reuse the failed module response when importing the same URL.
+      if (!moduleMap.has(url))
+        moduleMap.set(url, moduleMap.size === 0 ? firstImport.promise : Promise.resolve());
+      return moduleMap.get(url);
+    },
+  });
+  await player.captureCamera();
+  const goLive = player.goLive();
+  await turn();
+  firstImport.reject(new Error('The SDK request received a 503'));
+  await turn();
+  token.resolve(Response.json({ mode: 'twilio', token: 'token', roomName: 'heat' }));
+  await goLive;
+  assert.deepEqual([...moduleMap.keys()], ['/vendor/video-client.js', '/vendor/video-client.js?retry=1']);
+  assert.equal(player.counts().connections, 1);
+});
+
+test('a stalled Video SDK import times out and Retry loads a fresh URL', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const imports = [];
+  let failure;
+  const player = phone({ importSDK(url) {
+    imports.push(url);
+    if (imports.length === 1) return new Promise(() => {});
+  } });
+  const goLive = player.goLive().catch(error => { failure = error; });
+  await turn();
+  t.mock.timers.tick(11_000);
+  await turn();
+  assert.match(failure?.message || '', /Retry connection/);
+  await goLive;
+  assert.equal(player.counts().connections, 0);
+
+  await player.retryConnection();
+  assert.deepEqual(imports, ['/vendor/video-client.js', '/vendor/video-client.js?retry=1']);
+  assert.equal(player.counts().connections, 1);
+});
+
+test('a landscape camera previews and publishes the original native stream', async () => {
+  const player = phone();
+  await player.captureCamera();
+  await player.goLive();
+  const { canvasCaptures, nativeStream, publishedStream } = player.media();
+  assert.equal(player.previewStream(), nativeStream);
+  assert.equal(publishedStream, nativeStream);
+  assert.equal(canvasCaptures, 0);
+});
 
 test('a stalled evidence upload does not delay the phone becoming ready', async () => {
   const { promise, resolve } = Promise.withResolvers();
