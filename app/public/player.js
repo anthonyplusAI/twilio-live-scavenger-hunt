@@ -973,17 +973,21 @@ async function uploadFrame() {
   if (app.frameUpload || !app.token || !app.camera || !hasSlot() ||
     (app.mediaMode === 'twilio' && !app.mediaLinkUp)) return;
   if (!['lobby', 'countdown', 'locked', 'hunt', 'active', 'review', 'judging'].includes(phase())) return;
+  const heat = app.state.heat;
   const upload = new AbortController();
   app.frameUpload = upload;
   const expired = new Promise(resolve => upload.signal.addEventListener('abort', () => resolve(null), { once: true }));
   const deadline = setTimeout(() => upload.abort(), 5_000);
   try {
     let blob = await Promise.race([frameBlob(), expired]);
-    if (blob?.size > 150_000 && !upload.signal.aborted)
+    if (blob?.size > 150_000 && !upload.signal.aborted && app.state?.heat === heat)
       blob = await Promise.race([frameBlob(0.36, 260), expired]);
-    if (!upload.signal.aborted && blob?.size && blob.size <= 150_000 && app.camera && hasSlot() &&
-      (app.mediaMode !== 'twilio' || app.mediaLinkUp))
-      await request('/frame', { method: 'POST', body: blob, auth: true, signal: upload.signal });
+    if (!upload.signal.aborted && blob?.size && blob.size <= 150_000 && app.state?.heat === heat &&
+      app.camera && hasSlot() && (app.mediaMode !== 'twilio' || app.mediaLinkUp)) {
+      await request('/frame', {
+        method: 'POST', body: blob, auth: true, signal: upload.signal, headers: { 'X-Camera-Heat': String(heat) },
+      });
+    }
   } catch (error) {
     if (error.status === 401) await reconcileAfterUnauthorized();
   } finally {

@@ -115,7 +115,11 @@ function arena(mode, { stallAuth = false, stallToken = false } = {}) {
     }
   }
   const decodedStill = 'data:image/jpeg;base64,fixture';
-  const canvas = { getContext: () => ({ drawImage() {} }), toDataURL: () => decodedStill };
+  let lastStillSource;
+  const canvas = {
+    getContext: () => ({ drawImage(element) { lastStillSource = element; } }),
+    toDataURL: () => decodedStill,
+  };
   const context = vm.createContext({
     location: { pathname: '/e/test/arena', search: '' }, URLSearchParams, URL, AbortController,
     document: {
@@ -163,6 +167,8 @@ function arena(mode, { stallAuth = false, stallToken = false } = {}) {
   return {
     connections, imageRequests, tokenRequests, requestSignals, decodedStill, advance,
     tile: () => tiles.children.find(tile => tile.dataset.playerId === 'a'),
+    signInLink: () => element('cameraSignIn'),
+    lastStillSource: () => lastStillSource,
     async state({ mediaConnected = false, status = 'joined', heat = 1, inRoster = true, phase = 'lobby' } = {}) {
       context.payload = {
         event: { name: 'Test event', mediaMode: mode }, serverTime: now,
@@ -178,7 +184,7 @@ function arena(mode, { stallAuth = false, stallToken = false } = {}) {
     },
     tick() {
       advance(700);
-      vm.runInContext('refreshRehearsalFrames()', context);
+      vm.runInContext('refreshCameraFrames()', context);
     },
   };
 }
@@ -220,7 +226,7 @@ test('the roster cannot mark a camera Live before playback', async () => {
   const video = camera();
   wall.connections[0].onTrack({ identity: 'p:a', element: video, track: {} });
   assert.equal(wall.tile().classList.contains('is-live'), false);
-  assert.equal(wall.tile().querySelector('.tile-state').textContent, 'Connecting');
+  assert.equal(wall.tile().querySelector('.tile-state').textContent, 'Camera connecting');
 });
 
 test('an old track cannot clear its replacement or play in the next heat', async () => {
@@ -397,4 +403,99 @@ test('sign-out clears the wall’s frozen result frames', async () => {
   await wall.authError(401);
   assert.ok(!wall.tile().querySelector('.frozen-frame'));
   assert.equal(wall.tile().classList.contains('is-frozen'), false);
+});
+
+
+test('an occupied signed-out arena offers the current wall as its sign-in destination', async () => {
+  const wall = arena('twilio');
+  await wall.authError(401);
+  await wall.state({ mediaConnected: true, status: 'ready' });
+
+  assert.equal(wall.signInLink().hidden, false);
+  assert.equal(wall.signInLink().href, '/login?next=%2Fe%2Ftest%2Farena');
+  assert.equal(wall.tile().querySelector('.tile-state').textContent, 'Sign in');
+  assert.equal(wall.connections.length, 0);
+  wall.tick();
+  assert.equal(wall.imageRequests.length, 0);
+
+  await wall.state({ inRoster: false });
+  assert.equal(wall.signInLink().hidden, true);
+});
+
+test('a signed-in Twilio tile shows fresh same-heat snapshots until its video plays', async () => {
+  const wall = arena('twilio');
+  await wall.state({ mediaConnected: true, status: 'ready', heat: 3 });
+  wall.tick();
+  assert.equal(wall.imageRequests.length, 1);
+  const [snapshot] = wall.imageRequests;
+  assert.equal(new URL(snapshot.src, 'https://example.com').searchParams.get('live'), '3');
+  snapshot.load();
+  assert.equal(wall.tile().querySelector('.tile-state').textContent, 'Snapshots');
+  assert.ok(wall.tile().querySelector('.camera-snapshot') === snapshot);
+
+  const video = camera();
+  wall.connections[0].onTrack({ identity: 'p:a', element: video, track: {} });
+  assert.deepEqual(wall.tile().querySelector('.feed-art').children, [video, snapshot]);
+  assert.equal(wall.tile().querySelector('.tile-state').textContent, 'Snapshots');
+  video.playing();
+  assert.equal(wall.tile().querySelector('.tile-state').textContent, 'Live');
+  assert.equal(wall.tile().querySelector('.camera-snapshot'), null);
+  wall.tick();
+  assert.equal(wall.imageRequests.length, 1);
+});
+
+test('the Twilio snapshot expires when the wall cannot refresh it', async () => {
+  const wall = arena('twilio');
+  await wall.state({ mediaConnected: true, status: 'ready' });
+  wall.tick();
+  assert.equal(wall.imageRequests.length, 1);
+  wall.imageRequests[0].load();
+  wall.tick();
+  assert.equal(wall.imageRequests.length, 1);
+  wall.tick();
+  assert.equal(wall.imageRequests.length, 2);
+  wall.imageRequests[1].onerror();
+  wall.advance(5_000);
+
+  assert.equal(wall.tile().querySelector('.camera-snapshot'), null);
+  assert.equal(wall.tile().querySelector('.tile-state').textContent, 'Camera connecting');
+});
+
+
+const fallbackTransitions = [
+  ['a new heat', wall => wall.state({ heat: 2, mediaConnected: true })],
+  ['result', wall => wall.state({ phase: 'result', status: 'finished', mediaConnected: true })],
+  ['sign-out', wall => wall.authError(401)],
+];
+for (const [label, transition] of fallbackTransitions) {
+  test(`an in-flight Twilio snapshot is discarded after ${label}`, async () => {
+    const wall = arena('twilio');
+    await wall.state({ mediaConnected: true });
+    wall.tick();
+    const [image] = wall.imageRequests;
+    await transition(wall);
+    image.load();
+    assert.equal(wall.tile().querySelector('.camera-snapshot'), null);
+    assert.equal(wall.tile().classList.contains('is-snapshot'), false);
+  });
+}
+
+
+test('the result freezes a visible Twilio snapshot instead of an older video frame', async () => {
+  const wall = arena('twilio');
+  await wall.state({ mediaConnected: true, status: 'ready' });
+  const video = camera();
+  wall.connections[0].onTrack({ identity: 'p:a', element: video, track: {} });
+  video.playing();
+  video.dispatchEvent(new Event('waiting'));
+
+  wall.tick();
+  const [snapshot] = wall.imageRequests;
+  snapshot.load();
+  assert.equal(wall.tile().querySelector('.tile-state').textContent, 'Snapshots');
+
+  await wall.state({ phase: 'result', status: 'finished', mediaConnected: true });
+  assert.ok(wall.lastStillSource() === snapshot);
+  assert.ok(wall.tile().querySelector('.frozen-frame'));
+  assert.equal(wall.tile().querySelector('.camera-snapshot'), null);
 });

@@ -947,6 +947,84 @@ test('camera snapshots are available to a signed-in wall but not to an anonymous
   } finally { await app.close(); }
 });
 
+test('live camera snapshots require an operator and a fresh frame from a connected player in the requested heat', async () => {
+  const app = await fixture({ startMode: 'manual' });
+  try {
+    const { slug } = app.event;
+    const player = await app.join('Live camera');
+    const { cookie } = await app.login('operator', 'operator-password-123');
+    const path = `/api/e/${slug}/frame/${player.player.id}`;
+    const heat = player.player.heat;
+    const livePath = `${path}?live=${heat}`;
+    const upload = () => app.request(`/api/e/${slug}/frame`, {
+      method: 'POST', token: player.token, body: Buffer.from([0xff, 0xd8, 0xff, 0xd9]),
+      headers: { 'X-Camera-Heat': String(heat) },
+    });
+    assert.equal((await upload()).response.status, 200);
+    app.engine.setTransport(slug, player.token, 'twilio');
+    app.engine.setMediaConnected(slug, player.player.id, true);
+    assert.equal((await app.request(livePath, { cookie })).response.status, 404);
+    assert.equal((await upload()).response.status, 200);
+    assert.equal((await app.request(livePath)).response.status, 401);
+    assert.equal((await app.request(`${path}?live=${heat + 1}`, { cookie })).response.status, 404);
+    app.engine.setMediaConnected(slug, player.player.id, false);
+    assert.equal((await app.request(livePath, { cookie })).response.status, 404);
+    app.engine.setMediaConnected(slug, player.player.id, true);
+
+    app.now += 4_000;
+    const fresh = await app.request(livePath, { cookie });
+    assert.equal(fresh.response.status, 200);
+    assert.equal(fresh.response.headers.get('content-type'), 'image/jpeg');
+    assert.equal(fresh.response.headers.get('cache-control'), 'no-store');
+    app.now += 1;
+    assert.equal((await app.request(livePath, { cookie })).response.status, 404);
+    assert.equal((await app.request(path, { cookie })).response.status, 200);
+  } finally { await app.close(); }
+});
+
+test('a live snapshot cannot reuse a frame after the player replays in a new heat', async () => {
+  const app = await fixture({ minPlayers: 2, startMode: 'manual', autoAdvance: false });
+  try {
+    const { slug } = app.event;
+    const first = await app.join('Camera one');
+    const second = await app.join('Camera two');
+    const { cookie } = await app.login();
+    assert.equal((await app.ready(first)).response.status, 200);
+    assert.equal((await app.ready(second)).response.status, 200);
+    app.engine.command(slug, 'start', {}, { id: 'operator' });
+    app.now += 3_000;
+    app.engine.tickAll();
+    const api = `/api/e/${slug}`;
+    const path = `${api}/frame/${first.player.id}`;
+    const image = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
+    const upload = heat => app.request(`${api}/frame`, {
+      method: 'POST', token: first.token, body: image,
+      headers: heat == null ? {} : { 'X-Camera-Heat': String(heat) },
+    });
+    assert.equal((await upload(first.player.heat)).response.status, 200);
+    assert.equal((await app.request(`${path}?live=${first.player.heat}`, { cookie })).response.status, 200);
+
+    app.engine.command(slug, 'award', { winners: [first.player.id] }, { id: 'operator' });
+    assert.equal((await app.request(`${path}?live=${first.player.heat}`, { cookie })).response.status, 404);
+    assert.equal((await app.request(path, { cookie })).response.status, 200);
+    assert.equal((await app.request(`${api}/replay`, { method: 'POST', token: first.token })).response.status, 200);
+    app.engine.command(slug, 'nextHeat', {}, { id: 'operator' });
+    assert.equal((await app.ready(first)).response.status, 200);
+    const currentHeat = first.player.heat + 1;
+    const livePath = `${path}?live=${currentHeat}`;
+
+    assert.equal((await app.request(livePath, { cookie })).response.status, 404);
+    for (const staleHeat of [first.player.heat, undefined]) {
+      assert.equal((await upload(staleHeat)).response.status, 200);
+      assert.equal((await app.request(path, { cookie })).response.status, 200);
+      assert.equal((await app.request(livePath, { cookie })).response.status, 404);
+    }
+
+    assert.equal((await upload(currentHeat)).response.status, 200);
+    assert.equal((await app.request(livePath, { cookie })).response.status, 200);
+  } finally { await app.close(); }
+});
+
 test('the wall media token endpoint accepts a display UUID from an authenticated operator', async () => {
   const app = await fixture();
   try {

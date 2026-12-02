@@ -9,8 +9,10 @@ const turn = () => new Promise(setImmediate);
 const pendingUntilAbort = signal => new Promise((_, reject) => {
   signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
 });
+const testFrame = new Blob(['frame'], { type: 'image/jpeg' });
 
-function phone({ upload = async () => Response.json({ ok: true }), respondReady, respondMediaToken } = {}) {
+function phone({ encodeFrame = send => send(testFrame), upload = async () => Response.json({ ok: true }),
+  respondReady, respondMediaToken } = {}) {
   const elements = new Map();
   const element = id => {
     if (!elements.has(id)) elements.set(id, {
@@ -36,7 +38,7 @@ function phone({ upload = async () => Response.json({ ok: true }), respondReady,
       getElementById: element,
       querySelectorAll() { return []; },
       createElement() {
-        return { getContext: () => ({ drawImage() {} }), toBlob: send => send(new Blob(['frame'], { type: 'image/jpeg' })) };
+        return { getContext: () => ({ drawImage() {} }), toBlob: encodeFrame };
       },
     },
     window: { addEventListener() {} }, localStorage: storage, sessionStorage: storage,
@@ -82,6 +84,10 @@ function phone({ upload = async () => Response.json({ ok: true }), respondReady,
       context.payload = { state: state(true, status) };
       vm.runInContext('applyState(payload)', context);
     },
+    advanceHeat() {
+      context.payload = { state: { ...state(true, 'ready'), heat: 2, version: 4 } };
+      vm.runInContext('applyState(payload)', context);
+    },
   };
 }
 
@@ -112,6 +118,29 @@ test('a hung upload times out so the next evidence frame can be sent', async t =
   await player.tickUpload();
   assert.equal(attempts[0]?.aborted, true);
   assert.equal(attempts.length, 2);
+});
+
+test('a JPEG finishing after the heat changes is discarded and the next upload carries its heat', async () => {
+  const sentHeats = [];
+  let finishFirstFrame;
+  const player = phone({
+    encodeFrame(send) {
+      if (finishFirstFrame) send(testFrame);
+      else finishFirstFrame = send;
+    },
+    upload({ headers }) {
+      sentHeats.push(new Headers(headers).get('X-Camera-Heat'));
+      return Response.json({ ok: true });
+    },
+  });
+  await player.goLive();
+  player.advanceHeat();
+  finishFirstFrame(testFrame);
+  await turn();
+  assert.deepEqual(sentHeats, []);
+
+  await player.tickUpload();
+  assert.deepEqual(sentHeats, ['2']);
 });
 
 test('a temporary readiness failure keeps the camera published', async () => {
