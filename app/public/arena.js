@@ -758,15 +758,23 @@ function refreshRehearsalFrames() {
     if (!canShowCamera(player) || !player.mediaConnected || !playerTile(id)) continue;
     let frame = app.rehearsalFrames.get(id);
     if (!frame) {
-      frame = { image: null, pending: false };
+      frame = { image: null, pending: null };
       app.rehearsalFrames.set(id, frame);
     }
     if (frame.pending) continue;
-    frame.pending = true;
     const image = new Image();
+    frame.pending = image;
+    const finish = () => {
+      if (frame.pending !== image) return false;
+      clearTimeout(timeout);
+      frame.pending = null;
+      return true;
+    };
+    const timeout = setTimeout(() => {
+      if (finish()) image.removeAttribute('src');
+    }, 4_000);
     image.onload = () => {
-      frame.pending = false;
-      if (app.rehearsalFrames.get(id) !== frame || !app.wallAuthorized ||
+      if (!finish() || app.rehearsalFrames.get(id) !== frame || !app.wallAuthorized ||
           app.event?.mediaMode !== 'rehearsal' || app.state.heat !== heat ||
           phase() === 'result' || !cameraPlayer(id)?.mediaConnected) return;
       rememberPlayerFrame(id, image);
@@ -776,7 +784,7 @@ function refreshRehearsalFrames() {
       image.alt = '';
       attachFeed(id, image, true);
     };
-    image.onerror = () => { frame.pending = false; };
+    image.onerror = finish;
     image.src = `${apiBase}/frame/${encodeURIComponent(id)}?t=${Date.now()}`;
   }
 }

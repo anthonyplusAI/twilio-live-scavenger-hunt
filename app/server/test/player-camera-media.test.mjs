@@ -6,8 +6,11 @@ import vm from 'node:vm';
 const playerSource = readFileSync(new URL('../../public/player.js', import.meta.url), 'utf8')
   .replace("import('/vendor/video-client.js')", 'Promise.resolve(videoClient)');
 const turn = () => new Promise(setImmediate);
+const pendingUntilAbort = signal => new Promise((_, reject) => {
+  signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+});
 
-function phone({ upload = async () => Response.json({ ok: true }), respondReady = null } = {}) {
+function phone({ upload = async () => Response.json({ ok: true }), respondReady, respondMediaToken } = {}) {
   const elements = new Map();
   const element = id => {
     if (!elements.has(id)) elements.set(id, {
@@ -45,13 +48,14 @@ function phone({ upload = async () => Response.json({ ok: true }), respondReady 
     },
     clearInterval() {},
     async fetch(url, options) {
-      if (url.endsWith('/media-token')) return Response.json({ mode: 'twilio', token: 'token', roomName: 'heat' });
+      if (url.endsWith('/media-token'))
+        return respondMediaToken?.(options) ?? Response.json({ mode: 'twilio', token: 'token', roomName: 'heat' });
       if (url.endsWith('/frame')) return upload(options);
       if (url.endsWith('/ready')) {
         readyRequests += 1;
-        if (respondReady) return respondReady();
         const snapshot = state(true, 'ready');
-        return Response.json({ player: { ...snapshot.roster[0], heat: 1 }, state: snapshot });
+        return respondReady?.(options, readyRequests) ??
+          Response.json({ player: { ...snapshot.roster[0], heat: 1 }, state: snapshot });
       }
       // The normal boot fetch is held while the test provides a lobby.
       return new Promise(() => {});
@@ -70,6 +74,7 @@ function phone({ upload = async () => Response.json({ ok: true }), respondReady 
     app.camera = {}; app.cameraVideo = { videoWidth: 540, videoHeight: 960 };`, context);
   return {
     goLive: () => vm.runInContext('goLive()', context),
+    retryConnection: () => vm.runInContext('ensureMediaReady()', context),
     html: () => element('screen').innerHTML,
     counts: () => ({ connections, disconnects, readyRequests }),
     tickUpload: () => uploadTick?.(),
@@ -98,7 +103,7 @@ test('a hung upload times out so the next evidence frame can be sent', async t =
   const player = phone({ upload: ({ signal }) => {
     attempts.push(signal);
     if (attempts.length > 1) return Response.json({ ok: true });
-    return new Promise((_, reject) => signal?.addEventListener('abort', () => reject(signal.reason), { once: true }));
+    return pendingUntilAbort(signal);
   } });
   void player.goLive();
   await turn();
@@ -132,4 +137,47 @@ test('delayed server confirmation readies the same camera publication', async t 
   assert.ok(player.counts().readyRequests > earlierRequests);
   assert.equal(player.counts().connections, 1);
   assert.match(player.html(), /Your camera is connected/);
+});
+
+test('a hung readiness response body cannot consume camera confirmation', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  let firstRequest;
+  const player = phone({ respondReady: ({ signal }, attempt) => {
+    if (attempt !== 1) return;
+    firstRequest = signal;
+    return { ok: true, json: () => pendingUntilAbort(signal) };
+  } });
+  const goLive = player.goLive();
+  await turn();
+  player.confirmMedia();
+  assert.equal(player.counts().readyRequests, 1);
+  t.mock.timers.tick(6_000);
+  await turn();
+  assert.equal(firstRequest?.aborted, true);
+  assert.deepEqual(player.counts(), { connections: 1, disconnects: 0, readyRequests: 2 });
+  await goLive;
+  assert.match(player.html(), /1 READY/);
+});
+
+test('a stalled camera token request leaves the preview available for Retry', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  let firstRequest;
+  let requests = 0;
+  const player = phone({ respondMediaToken: ({ signal }) => {
+    requests += 1;
+    if (requests !== 1) return;
+    firstRequest = signal;
+    return pendingUntilAbort(signal);
+  } });
+  const goLive = player.goLive();
+  const rejected = assert.rejects(goLive, /Retry connection/);
+  await turn();
+  t.mock.timers.tick(11_000);
+  await turn();
+  assert.equal(firstRequest?.aborted, true);
+  await rejected;
+  assert.match(player.html(), /CAMERA ON/);
+  await player.retryConnection();
+  assert.equal(player.counts().connections, 1);
+  assert.match(player.html(), /1 READY/);
 });

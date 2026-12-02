@@ -124,8 +124,7 @@ function voterCookie(req, res, secure) {
 
 class Limiter {
   constructor() { this.buckets = new Map(); }
-  check(key, limit, windowMs) {
-    const now = Date.now();
+  check(key, limit, windowMs, now = Date.now()) {
     const previous = this.buckets.get(key);
     const current = previous && previous.until > now ? previous : { count: 0, until: now + windowMs };
     current.count++;
@@ -603,10 +602,17 @@ export function createHttpServer({ store, engine, auth, media, judge, integratio
       }
       if (method === 'POST' && tail === 'evidence') {
         auth.require(req.headers.cookie, 'operator', req.headers['x-csrf-token'] || '');
-        limiter.check(`evidence:${slug}:${ip}`, 100, 60_000);
         const body = await readJson(req, BODY_LIMIT);
         if (typeof body.playerId !== 'string' || typeof body.imageBase64 !== 'string' || !/^[A-Za-z0-9+/]+={0,2}$/.test(body.imageBase64))
           throw new ValidationError('Send a player and JPEG evidence.', 'invalid_evidence');
+        const state = store.getRuntime(event.id);
+        if (['hunt', 'review'].includes(state?.phase) && state.lockedPlayerIds.includes(body.playerId)) {
+          // Apply the wall's sample cadence across all displays before charging the shared request budget.
+          const interval = Math.max(state.promptSnapshot?.judgeMode === 'ai-assisted' ? 2_800 : 1_400,
+            state.lockedPlayerIds.length * 750);
+          limiter.check(`evidence-player:${state.heatId}:${body.playerId}`, 1, interval, engine.now());
+        }
+        limiter.check(`evidence:${slug}:${ip}`, 100, 60_000);
         const buffer = Buffer.from(body.imageBase64, 'base64');
         const receipt = media.storeFrame(event.id, body.playerId, buffer);
         const receiptAt = Date.parse(receipt.receivedAt);

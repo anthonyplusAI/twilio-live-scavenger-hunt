@@ -107,6 +107,7 @@ function arena(mode, { stallAuth = false, stallToken = false } = {}) {
       if (value.startsWith('/api/')) imageRequests.push(this);
     }
     get src() { return this.url; }
+    removeAttribute(name) { if (name === 'src') this.url = ''; }
     load() {
       this.naturalWidth = 100;
       this.naturalHeight = 160;
@@ -281,6 +282,32 @@ test('a rehearsal JPEG reuses its decoded image across roster redraws', async ()
 
   await wall.state({ mediaConnected: true, status: 'ready' });
   assert.equal(wall.tile().querySelector('.rehearsal-frame'), image);
+});
+
+test('a stalled rehearsal JPEG expires without replacing the last good frame', async () => {
+  const wall = arena('rehearsal');
+  await wall.state({ mediaConnected: true });
+  wall.tick();
+  const [good] = wall.imageRequests;
+  good.load();
+
+  wall.tick();
+  const stalled = wall.imageRequests[1];
+  wall.advance(5_000);
+  wall.tick();
+  assert.equal(wall.imageRequests.length, 3);
+  assert.equal(stalled.src, '');
+  assert.ok(wall.tile().querySelector('.rehearsal-frame') === good);
+
+  stalled.load();
+  stalled.onerror();
+  wall.tick();
+  assert.equal(wall.imageRequests.length, 3);
+  assert.ok(wall.tile().querySelector('.rehearsal-frame') === good);
+
+  const replacement = wall.imageRequests[2];
+  replacement.load();
+  assert.ok(wall.tile().querySelector('.rehearsal-frame') === replacement);
 });
 
 test('a JPEG requested in an old heat cannot appear in the next heat', async () => {

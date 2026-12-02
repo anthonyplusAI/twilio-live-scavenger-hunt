@@ -227,6 +227,20 @@ async function request(path, { method = 'GET', body, auth = false, headers = {},
   return value;
 }
 
+async function requestMedia(path, method, timeoutMs) {
+  const controller = new AbortController();
+  const deadline = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await request(path, { method, auth: true, signal: controller.signal });
+    if (!controller.signal.aborted) return response;
+  } catch (error) {
+    if (!controller.signal.aborted) throw error;
+  } finally { clearTimeout(deadline); }
+  const error = new Error('The booth did not respond. Tap Retry connection.');
+  error.code = 'media_request_timeout';
+  throw error;
+}
+
 function activity(type, properties = {}) {
   if (isResultDemo) return;
   const onceKey = type === 'landing_opened' ? type : type === 'result_viewed' ? `${type}:${app.state?.heat}` : null;
@@ -989,7 +1003,7 @@ async function ensureMediaReady() {
   const generation = app.mediaGeneration;
   app.mediaBusy = (async () => {
     if (!app.media) {
-      const data = await request('/media-token', { auth: true });
+      const data = await requestMedia('/media-token', 'GET', 10_000);
       if (generation !== app.mediaGeneration) return;
       app.mediaMode = data.mode;
       if (data.mode === 'twilio') {
@@ -1059,7 +1073,7 @@ async function ensureMediaReady() {
       app.player?.status === 'joined' && phase() === 'lobby') {
       const hadConfirmation = rosterPlayer()?.mediaConnected;
       try {
-        const response = await request('/ready', { method: 'POST', auth: true });
+        const response = await requestMedia('/ready', 'POST', 5_000);
         if (generation !== app.mediaGeneration) return;
         if (response.player) applyPrivatePlayer(response.player);
         if (response.state) applyState({ state: response.state });
@@ -1068,8 +1082,10 @@ async function ensureMediaReady() {
       } catch (error) {
         if (generation !== app.mediaGeneration) return;
         if (error.status === 401) { await reconcileAfterUnauthorized(); return; }
-        if (error.code !== 'media_required') throw error;
-        if (!hadConfirmation && rosterPlayer()?.mediaConnected) continue;
+        const needsConfirmation = error.code === 'media_required';
+        if ((needsConfirmation || error.code === 'media_request_timeout') &&
+          !hadConfirmation && rosterPlayer()?.mediaConnected) continue;
+        if (!needsConfirmation) throw error;
         if (Date.now() >= readyDeadline) {
           throw new Error('Your video is connected, but the booth has not confirmed it yet. Tap Retry connection.');
         }
