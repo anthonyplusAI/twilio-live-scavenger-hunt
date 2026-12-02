@@ -947,6 +947,19 @@ test('camera snapshots are available to a signed-in wall but not to an anonymous
   } finally { await app.close(); }
 });
 
+test('the wall media token endpoint accepts a display UUID from an authenticated operator', async () => {
+  const app = await fixture();
+  try {
+    const path = `/api/admin/e/${app.event.slug}/media-token?role=wall`;
+    const id = 'cdaa3395-a6fa-46de-8978-18e86e407fc7';
+    assert.equal((await app.request(`${path}&displayId=${id}`)).response.status, 401);
+    const { cookie } = await app.login('operator', 'operator-password-123');
+    assert.equal((await app.request(`${path}&displayId=${id}`, { cookie })).response.status, 200);
+    assert.equal((await app.request(`${path}&displayId=invalid`, { cookie })).response.status, 400);
+    assert.equal((await app.request(path, { cookie })).response.status, 200);
+  } finally { await app.close(); }
+});
+
 test('phone and operator evidence routes identify their sources to the judge', async () => {
   const sources = [];
   const app = await fixture({}, { onJudgeSubmit: args => sources.push(args.source) });

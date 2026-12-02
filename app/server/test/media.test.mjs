@@ -10,6 +10,7 @@ const credentials = {
 };
 const event = { id: 'event-uuid-123', maxPlayers: 6 };
 const player = { id: 'player-uuid-456', heat: 3, slot: 2 };
+const displayId = 'cdaa3395-a6fa-46de-8978-18e86e407fc7';
 const jwtPayload = token => JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString('utf8'));
 
 function fakeClient() {
@@ -89,13 +90,13 @@ test('creates one unrecorded Group Room and issues room scoped player and wall t
   const [first, second, wall] = await Promise.all([
     media.playerToken(event, player),
     media.playerToken(event, { ...player, id: 'other-player' }),
-    media.wallToken(event, 3),
+    media.wallToken(event, 3, displayId),
   ]);
   assert.equal(client.creates.length, 1);
   assert.deepEqual(client.creates[0], {
     uniqueName: roomName,
     type: 'group',
-    maxParticipants: 7,
+    maxParticipants: 8,
     recordParticipantsOnConnect: false,
     statusCallback: 'https://booth.example/webhooks/twilio/video',
     statusCallbackMethod: 'POST',
@@ -109,16 +110,29 @@ test('creates one unrecorded Group Room and issues room scoped player and wall t
   assert.equal(jwtPayload(first.token).grants.identity, `p:${player.id}`);
   assert.equal(jwtPayload(second.token).grants.identity, 'p:other-player');
   assert.equal(jwtPayload(wall.token).grants.video.room, roomName);
-  assert.equal(jwtPayload(wall.token).grants.identity, `wall:${event.id}:3`);
+  assert.equal(jwtPayload(wall.token).grants.identity, `wall:${displayId}`);
 });
 
-test('room capacity keeps space for six players and the wall after a live limit increase', async () => {
+test('room capacity keeps space for six players and two arena displays after a live limit increase', async () => {
   const client = fakeClient();
   const media = new MediaService({ publicBaseUrl: 'https://booth.example', env: credentials, twilioClient: client });
   const smallHeat = { ...event, maxPlayers: 2 };
   await media.playerToken(smallHeat, player);
-  assert.equal(client.creates[0].maxParticipants, 7);
+  assert.equal(client.creates[0].maxParticipants, 8);
   assert.equal(client.creates.length, 1);
+});
+
+test('arena displays share a heat room with distinct identities that stay stable on retry', async () => {
+  const media = new MediaService({ publicBaseUrl: 'https://booth.example', env: credentials, twilioClient: fakeClient() });
+  const main = await media.wallToken(event, 3, displayId);
+  const staff = await media.wallToken(event, 3, '641dcc1d-ba93-4584-8b5a-4eb2b6e50341');
+  const retry = await media.wallToken(event, 3, displayId);
+  assert.equal(main.roomName, staff.roomName);
+  assert.notEqual(main.identity, staff.identity);
+  assert.equal(main.identity, retry.identity);
+  assert.equal(jwtPayload(staff.token).grants.identity, staff.identity);
+  const legacy = await media.wallToken(event, 3);
+  assert.notEqual(legacy.identity, (await media.wallToken(event, 3)).identity);
 });
 
 test('queued players cannot obtain Twilio tokens and public HTTPS is required', async () => {

@@ -45,11 +45,13 @@ export async function connectWall({ token, roomName, onTrack, onTrackRemoved, on
 
   function subscribe(track, participant) {
     if (track.kind !== 'video') return;
-    const element = track.attach();
+    const id = `${participant.sid}:${track.sid}`;
+    if (attached.has(id)) return;
+    const element = document.createElement('video');
     element.autoplay = true;
     element.muted = true;
     element.playsInline = true;
-    const id = `${participant.sid}:${track.sid}`;
+    track.attach(element);
     attached.set(id, { element, track, participant });
     onTrack?.({ identity: participant.identity, element, track });
   }

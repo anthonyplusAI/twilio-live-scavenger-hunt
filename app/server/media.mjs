@@ -1,11 +1,12 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import twilio from 'twilio';
 import { ValidationError } from './config.mjs';
 
 const MAX_FRAME_BYTES = 150_000;
 const FRAME_TTL_MS = 15_000;
 const ROOM_CACHE_MS = 60_000;
-const ROOM_PARTICIPANT_CAPACITY = 7; // The app permits up to six players plus one wall subscriber.
+const ROOM_PARTICIPANT_CAPACITY = 8; // Six players, the booth display, and one staff display.
+const DISPLAY_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 export class MediaError extends Error {
   constructor(message, code = 'media_unavailable', status = 503) {
@@ -128,12 +129,14 @@ export class MediaService {
     return { mode, token: this._token(identity, roomName), roomName, identity };
   }
 
-  async wallToken(event, heat) {
+  async wallToken(event, heat, displayId = null) {
+    if (displayId != null && !DISPLAY_ID_PATTERN.test(displayId))
+      throw new ValidationError('Expected a version 4 display UUID.', 'invalid_display_id');
     const mode = this.mode();
     if (mode !== 'twilio') return { mode };
     const roomName = this.roomName(event, heat);
     await this._ensureRoom(event, heat);
-    const identity = `wall:${event.id}:${heat}`;
+    const identity = `wall:${displayId?.toLowerCase() ?? randomUUID()}`;
     return { mode, token: this._token(identity, roomName), roomName, identity };
   }
 

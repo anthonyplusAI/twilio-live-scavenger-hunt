@@ -599,7 +599,7 @@ export function createHttpServer({ store, engine, auth, media, judge, integratio
       if (method === 'GET' && tail === 'media-token') {
         auth.require(req.headers.cookie);
         if (url.searchParams.get('role') !== 'wall') throw new ValidationError('Choose the wall subscriber role.');
-        return json(res, 200, await media.wallToken(event, engine.snapshot(slug).state.heat));
+        return json(res, 200, await media.wallToken(event, engine.snapshot(slug).state.heat, url.searchParams.get('displayId')));
       }
       if (method === 'POST' && tail === 'evidence') {
         auth.require(req.headers.cookie, 'operator', req.headers['x-csrf-token'] || '');
