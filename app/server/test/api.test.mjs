@@ -984,10 +984,13 @@ test('two arena displays share one fallback evidence cadence per player', async 
   const samples = [];
   const app = await fixture({ startMode: 'manual' }, { onJudgeSubmit: sample => samples.push(sample) });
   try {
-    const first = await app.join('Camera one');
-    const second = await app.join('Camera two');
-    assert.equal((await app.ready(first)).response.status, 200);
-    assert.equal((await app.ready(second)).response.status, 200);
+    const players = [];
+    for (let index = 1; index <= 6; index += 1) {
+      const player = await app.join(`Camera ${index}`);
+      assert.equal((await app.ready(player)).response.status, 200);
+      players.push(player);
+    }
+    const [first, second, ...leavers] = players;
     app.engine.command(app.event.slug, 'start', {}, { id: 'operator' });
     app.now += 3_000;
     app.engine.tickAll();
@@ -1007,7 +1010,9 @@ test('two arena displays share one fallback evidence cadence per player', async 
     assert.equal(duplicate.value.code, 'rate_limited');
     assert.equal((await send(staff, second)).response.status, 200);
     assert.equal(samples.length, 2);
-    app.now += 3_000;
+    for (const player of leavers) app.engine.leave(app.event.slug, player.token);
+    // An AI sample arriving 200ms before the new two-player cadence is still usable.
+    app.now += 2_000;
     assert.equal((await send(staff, first)).response.status, 200);
     assert.equal(samples.length, 3);
   } finally { await app.close(); }

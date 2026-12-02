@@ -1082,6 +1082,7 @@ async function ensureMediaReady() {
       } catch (error) {
         if (generation !== app.mediaGeneration) return;
         if (error.status === 401) { await reconcileAfterUnauthorized(); return; }
+        if (app.player?.status !== 'joined' || phase() !== 'lobby' || !hasSlot()) return;
         const needsConfirmation = error.code === 'media_required';
         if ((needsConfirmation || error.code === 'media_request_timeout') &&
           !hadConfirmation && rosterPlayer()?.mediaConnected) continue;

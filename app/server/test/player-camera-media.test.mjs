@@ -26,7 +26,7 @@ function phone({ upload = async () => Response.json({ ok: true }), respondReady,
   let readyRequests = 0;
   let uploadTick;
   const state = (mediaConnected, status = 'joined') => ({
-    phase: 'lobby', heat: 1, version: mediaConnected ? 2 : 1,
+    phase: 'lobby', heat: 1, version: status === 'ready' ? 3 : mediaConnected ? 2 : 1,
     readyCount: status === 'ready' ? 1 : 0,
     roster: [{ id: 'ada', alias: 'Ada', slot: 1, status, mediaConnected }],
   });
@@ -78,8 +78,8 @@ function phone({ upload = async () => Response.json({ ok: true }), respondReady,
     html: () => element('screen').innerHTML,
     counts: () => ({ connections, disconnects, readyRequests }),
     tickUpload: () => uploadTick?.(),
-    confirmMedia() {
-      context.payload = { state: state(true) };
+    confirmMedia(status) {
+      context.payload = { state: state(true, status) };
       vm.runInContext('applyState(payload)', context);
     },
   };
@@ -156,6 +156,22 @@ test('a hung readiness response body cannot consume camera confirmation', async 
   assert.equal(firstRequest?.aborted, true);
   assert.deepEqual(player.counts(), { connections: 1, disconnects: 0, readyRequests: 2 });
   await goLive;
+  assert.match(player.html(), /1 READY/);
+});
+
+test('a readiness timeout does not report an error after the lobby confirms readiness', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  const player = phone({ respondReady: ({ signal }) => ({
+    ok: true, json: () => pendingUntilAbort(signal),
+  }) });
+  player.confirmMedia();
+  const goLive = player.goLive().catch(error => error);
+  await turn();
+  player.confirmMedia('ready');
+  assert.match(player.html(), /1 READY/);
+  t.mock.timers.tick(6_000);
+  assert.equal(await goLive, undefined);
+  assert.deepEqual(player.counts(), { connections: 1, disconnects: 0, readyRequests: 1 });
   assert.match(player.html(), /1 READY/);
 });
 

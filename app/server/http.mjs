@@ -126,7 +126,8 @@ class Limiter {
   constructor() { this.buckets = new Map(); }
   check(key, limit, windowMs, now = Date.now()) {
     const previous = this.buckets.get(key);
-    const current = previous && previous.until > now ? previous : { count: 0, until: now + windowMs };
+    const current = previous && previous.since + windowMs > now ? previous : { count: 0, since: now };
+    current.until = current.since + windowMs;
     current.count++;
     this.buckets.set(key, current);
     if (this.buckets.size > 10_000) {
@@ -607,9 +608,11 @@ export function createHttpServer({ store, engine, auth, media, judge, integratio
           throw new ValidationError('Send a player and JPEG evidence.', 'invalid_evidence');
         const state = store.getRuntime(event.id);
         if (['hunt', 'review'].includes(state?.phase) && state.lockedPlayerIds.includes(body.playerId)) {
-          // Apply the wall's sample cadence across all displays before charging the shared request budget.
-          const interval = Math.max(state.promptSnapshot?.judgeMode === 'ai-assisted' ? 2_800 : 1_400,
-            state.lockedPlayerIds.length * 750);
+          const roster = store.listPlayers(event.id, state.heat)
+            .filter(player => player.slot != null && !['left', 'kicked'].includes(player.status));
+          // Allow arrival jitter while keeping all displays below the shared request budget.
+          const interval = 0.9 * Math.max(state.promptSnapshot?.judgeMode === 'ai-assisted' ? 2_800 : 1_400,
+            roster.length * 750);
           limiter.check(`evidence-player:${state.heatId}:${body.playerId}`, 1, interval, engine.now());
         }
         limiter.check(`evidence:${slug}:${ip}`, 100, 60_000);
