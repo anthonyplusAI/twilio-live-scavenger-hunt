@@ -107,13 +107,28 @@ function safePath(pathname) {
   const target = resolve(PUBLIC_DIR, relative);
   return target.startsWith(PUBLIC_DIR + sep) ? target : null;
 }
-async function serveFile(res, pathname) {
+function acceptsGzip(header) {
+  const encodings = header.toLowerCase().split(',').map(value => value.split(';').map(part => part.trim()));
+  const gzip = encodings.find(([name]) => name === 'gzip') ?? encodings.find(([name]) => name === '*');
+  if (!gzip) return false;
+  const quality = gzip.slice(1).find(parameter => /^q\s*=/.test(parameter));
+  return quality == null || Number(quality.split('=')[1]) > 0;
+}
+async function serveFile(res, pathname, acceptEncoding = '') {
   const path = safePath(pathname);
   if (!path) return false;
+  const headers = {};
   let contents;
-  try { contents = await readFile(path); } catch { return false; }
+  if (pathname === '/vendor/video-client.js') {
+    headers.Vary = 'Accept-Encoding';
+    if (acceptsGzip(acceptEncoding)) {
+      contents = await readFile(`${path}.gz`).catch(() => null);
+      if (contents) headers['Content-Encoding'] = 'gzip';
+    }
+  }
+  try { contents ??= await readFile(path); } catch { return false; }
   const extension = path.slice(path.lastIndexOf('.'));
-  text(res, 200, contents, ASSET_TYPES[extension] || 'application/octet-stream');
+  text(res, 200, contents, ASSET_TYPES[extension] || 'application/octet-stream', headers);
   return true;
 }
 function voterCookie(req, res, secure) {
@@ -234,7 +249,7 @@ export function createHttpServer({ store, engine, auth, media, judge, integratio
           'X-Robots-Tag': 'noindex, nofollow' });
         return res.end();
       }
-      if (method === 'GET' && await serveFile(res, pathname)) return;
+      if (method === 'GET' && await serveFile(res, pathname, req.headers['accept-encoding'])) return;
 
       if (pathname === '/api/auth/session' && method === 'GET') {
         const session = auth.require(req.headers.cookie);

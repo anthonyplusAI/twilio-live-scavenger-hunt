@@ -7,7 +7,7 @@
     "node": ">=26"
   },
   "scripts": {
-    "build": "esbuild app/client/video-entry.js --bundle --minify --format=esm --target=es2022 --outfile=app/public/vendor/video-client.js",
+    "build": "esbuild app/client/video-entry.js --bundle --minify --format=esm --target=es2022 --outfile=app/public/vendor/video-client.js && node app/client/compress-video.mjs",
     "prestart": "npm run build",
     "start": "node app/server/index.mjs",
     "dev": "node --watch app/server/index.mjs",

@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
 const source = readFileSync(new URL('../../public/arena.js', import.meta.url), 'utf8')
-  .replace("import('/vendor/video-client.js')", 'loadVideoClient()');
+  .replace(/import\(([^)]+)\)/g, 'loadVideoClient($1)');
 
 class Element extends EventTarget {
   constructor(tagName = 'DIV') {
@@ -41,6 +41,14 @@ class Element extends EventTarget {
   }
 
   replaceChildren() { this.children.slice().forEach(child => child.remove()); }
+
+  replaceWith(replacement) {
+    const parent = this.parentElement;
+    const index = parent.children.indexOf(this);
+    this.remove();
+    parent.children.splice(index, 0, replacement);
+    replacement.parentElement = parent;
+  }
   setAttribute() {}
   play() { return Promise.resolve(); }
 
@@ -55,7 +63,7 @@ class Element extends EventTarget {
   querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
 }
 
-function arena(mode, { stallAuth = false, stallToken = false } = {}) {
+function arena(mode, { stallAuth = false, stallToken = false, importSdk } = {}) {
   let now = 10_000;
   let version = 0;
   let authFailure = 0;
@@ -77,16 +85,20 @@ function arena(mode, { stallAuth = false, stallToken = false } = {}) {
   const connections = [];
   const tokenRequests = [];
   const requestSignals = [];
+  const sdkRequests = [];
+  const snapshotRequests = [];
+  const streams = [];
   const element = id => {
     if (!nodes.has(id)) nodes.set(id, new Element());
     return nodes.get(id);
   };
   const tiles = element('players');
-  Object.defineProperty(tiles, 'innerHTML', {
-    set(markup) {
-      tiles.replaceChildren();
-      const pattern = /data-player-id="([^"]*)"[^]*?<span class="tile-state">([^<]*)/g;
-      for (const [, id, label] of markup.matchAll(pattern)) {
+  function tileTemplate() {
+    const content = {};
+    return {
+      content,
+      set innerHTML(markup) {
+        const [, id, label] = markup.match(/data-player-id="([^"]*)"[^]*?<span class="tile-state">([^<]*)/);
         const tile = new Element('ARTICLE');
         tile.dataset.playerId = id;
         const art = new Element();
@@ -96,10 +108,10 @@ function arena(mode, { stallAuth = false, stallToken = false } = {}) {
         status.classList.add('tile-state');
         status.textContent = label;
         tile.append(status);
-        tiles.append(tile);
-      }
-    },
-  });
+        content.firstElementChild = tile;
+      },
+    };
+  }
   class Image extends Element {
     constructor() { super('IMG'); }
     set src(value) {
@@ -127,10 +139,15 @@ function arena(mode, { stallAuth = false, stallToken = false } = {}) {
       createElement(tag) {
         if (tag === 'img') return new Image();
         if (tag === 'canvas') return canvas;
+        if (tag === 'template') return tileTemplate();
         return new Element(tag.toUpperCase());
       },
     },
     window: {}, addEventListener() {}, getComputedStyle: () => ({}), Image,
+    EventSource: class extends EventTarget {
+      constructor(url) { super(); this.url = url; streams.push(this); }
+    },
+    setInterval() { return 1; },
     Date: class extends Date { static now() { return now; } },
     setTimeout(callback, delay) {
       timers.set(++timerId, { due: now + delay, callback });
@@ -152,27 +169,34 @@ function arena(mode, { stallAuth = false, stallToken = false } = {}) {
         if (stallToken) return stalled(signal);
         return Promise.resolve({ ok: true, json: async () => ({ mode: 'twilio', roomName: 'room', token: 'token' }) });
       }
-      // Hold normal boot while the tests drive state updates and camera callbacks.
-      return new Promise(() => {});
+      // Hold the boot snapshot while tests drive state through the event stream.
+      snapshotRequests.push({ url, signal });
+      return stalled(signal);
     },
-    loadVideoClient: async () => ({
-      async connectWall(callbacks) {
-        const connection = { ...callbacks, disconnect() { callbacks.onDisconnected(); } };
-        connections.push(connection);
-        return connection;
-      },
-    }),
+    loadVideoClient: async url => {
+      sdkRequests.push(url);
+      await importSdk?.(url);
+      return {
+        async connectWall(callbacks) {
+          const connection = { ...callbacks, disconnect() { callbacks.onDisconnected(); } };
+          connections.push(connection);
+          return connection;
+        },
+      };
+    },
   });
   vm.runInContext(source, context);
   return {
-    connections, imageRequests, tokenRequests, requestSignals, decodedStill, advance,
+    connections, imageRequests, tokenRequests, requestSignals, sdkRequests, snapshotRequests, streams, decodedStill, advance,
     tile: () => tiles.children.find(tile => tile.dataset.playerId === 'a'),
     signInLink: () => element('cameraSignIn'),
     lastStillSource: () => lastStillSource,
-    async state({ mediaConnected = false, status = 'joined', heat = 1, inRoster = true, phase = 'lobby' } = {}) {
+    async state({ mediaConnected = false, status = 'joined', heat = 1, inRoster = true, phase = 'lobby', secondPlayer = false } = {}) {
+      const roster = inRoster ? [{ id: 'a', alias: 'Ada', slot: 1, status, mediaConnected }] : [];
+      if (secondPlayer) roster.push({ id: 'b', alias: 'Bea', slot: 2, status: 'joined', mediaConnected: false });
       context.payload = {
         event: { name: 'Test event', mediaMode: mode }, serverTime: now,
-        state: { phase, heat, version: ++version, roster: inRoster ? [{ id: 'a', alias: 'Ada', slot: 1, status, mediaConnected }] : [] },
+        state: { phase, heat, version: ++version, roster },
       };
       vm.runInContext('applyState(payload)', context);
       await vm.runInContext('ensureMedia()', context);
@@ -263,7 +287,8 @@ test('room reconnects keep the same unique page identity', async () => {
   const wall = arena('twilio');
   await wall.state();
   wall.connections[0].onDisconnected();
-  await wall.state();
+  wall.advance(1_000);
+  await new Promise(setImmediate);
   assert.deepEqual(wall.tokenRequests.map(path => new URL(path, 'https://example.com').searchParams.get('displayId')),
     ['ae795341-2d85-49dc-be1b-0e2aa3dcfbb6', 'ae795341-2d85-49dc-be1b-0e2aa3dcfbb6']);
 });
@@ -373,7 +398,8 @@ test('a transient auth check does not mint a replacement wall token', async () =
   await wall.state();
   await wall.authError(503);
   wall.connections[0].onDisconnected();
-  await wall.state();
+  wall.advance(1_000);
+  await new Promise(setImmediate);
   assert.equal(wall.tokenRequests.length, 1);
 });
 
@@ -488,6 +514,7 @@ test('the result freezes a visible Twilio snapshot instead of an older video fra
   wall.connections[0].onTrack({ identity: 'p:a', element: video, track: {} });
   video.playing();
   video.dispatchEvent(new Event('waiting'));
+  wall.advance(1_200);
 
   wall.tick();
   const [snapshot] = wall.imageRequests;
@@ -498,4 +525,126 @@ test('the result freezes a visible Twilio snapshot instead of an older video fra
   assert.ok(wall.lastStillSource() === snapshot);
   assert.ok(wall.tile().querySelector('.frozen-frame'));
   assert.equal(wall.tile().querySelector('.camera-snapshot'), null);
+});
+
+
+test('a live tile stays mounted through readiness, added slots, and hunt state', async () => {
+  const wall = arena('twilio');
+  await wall.state({ mediaConnected: true });
+  const video = camera();
+  wall.connections[0].onTrack({ identity: 'p:a', element: video, track: {} });
+  video.playing();
+  const tile = wall.tile();
+  const originalParent = video.parentElement;
+
+  await wall.state({ status: 'ready', mediaConnected: true });
+  assert.ok(wall.tile() === tile);
+  await wall.state({ status: 'ready', mediaConnected: true, secondPlayer: true });
+  assert.ok(wall.tile() === tile);
+  await wall.state({ phase: 'hunt', status: 'active', mediaConnected: true, secondPlayer: true });
+  assert.ok(wall.tile() === tile);
+  assert.ok(video.parentElement === originalParent);
+});
+
+test('a short video wait keeps the live image while a sustained stall allows snapshots', async () => {
+  const wall = arena('twilio');
+  await wall.state({ mediaConnected: true, status: 'ready' });
+  const video = camera();
+  wall.connections[0].onTrack({ identity: 'p:a', element: video, track: {} });
+  video.playing();
+
+  video.dispatchEvent(new Event('waiting'));
+  wall.tick();
+  assert.equal(wall.tile().querySelector('.tile-state').textContent, 'Live');
+  assert.equal(wall.imageRequests.length, 0);
+  video.playing();
+  wall.tick();
+  assert.equal(wall.tile().querySelector('.tile-state').textContent, 'Live');
+
+  video.dispatchEvent(new Event('waiting'));
+  wall.advance(1500);
+  wall.tick();
+  assert.equal(wall.imageRequests.length, 1);
+  wall.imageRequests[0].load();
+  assert.equal(wall.tile().querySelector('.tile-state').textContent, 'Snapshots');
+});
+
+test('a terminal wall disconnect reconnects while the lobby state is unchanged', async () => {
+  const wall = arena('twilio');
+  await wall.state();
+  wall.connections[0].onDisconnected();
+  assert.equal(wall.tokenRequests.length, 1);
+  wall.advance(1_000);
+  await new Promise(setImmediate);
+  assert.equal(wall.tokenRequests.length, 2);
+  assert.equal(wall.connections.length, 2);
+});
+
+test('the Video bundle starts loading while an authorized wall token is in flight', async () => {
+  const wall = arena('twilio', { stallToken: true });
+  const opening = wall.state().catch(() => {});
+  await new Promise(setImmediate);
+  assert.equal(wall.tokenRequests.length, 1);
+  assert.equal(wall.sdkRequests.length, 1);
+  assert.equal(wall.connections.length, 0);
+  wall.advance(8_001);
+  await opening;
+});
+
+test('the arena consumes SSE while its first public HTTP snapshot is stalled', async () => {
+  const wall = arena('twilio');
+  assert.equal(wall.streams.length, 1);
+  const payload = {
+    event: { name: 'Test event', mediaMode: 'twilio' },
+    state: { phase: 'lobby', heat: 1, version: 1, roster: [{ id: 'a', alias: 'Ada', slot: 1, status: 'ready', mediaConnected: true }] },
+  };
+  wall.streams[0].dispatchEvent(new MessageEvent('state', { data: JSON.stringify(payload) }));
+  await new Promise(setImmediate);
+  assert.ok(wall.tile());
+  assert.equal(wall.connections.length, 1);
+  const initialSignal = wall.snapshotRequests[0].signal;
+  assert.equal(initialSignal.aborted, false);
+  wall.advance(8_001);
+  assert.equal(initialSignal.aborted, true);
+  assert.ok(wall.tile());
+});
+
+
+test('an SDK module failure retries a fresh URL and reuses the successful import', async () => {
+  const failedUrls = new Set();
+  const wall = arena('twilio', { importSdk(url) {
+    if (!url.includes('?')) failedUrls.add(url);
+    if (failedUrls.has(url)) throw new Error('Cached SDK 503');
+  } });
+  await assert.rejects(wall.state(), /Cached SDK 503/);
+  wall.advance(1_000);
+  await new Promise(setImmediate);
+  assert.deepEqual(wall.sdkRequests, ['/vendor/video-client.js', '/vendor/video-client.js?retry=1']);
+  assert.equal(wall.connections.length, 1);
+
+  wall.connections[0].onDisconnected();
+  wall.advance(1_000);
+  await new Promise(setImmediate);
+  assert.equal(wall.sdkRequests.length, 2);
+  assert.equal(wall.connections.length, 2);
+});
+
+test('a stalled SDK import is shared across heats and releases the room after ten seconds', async () => {
+  const wall = arena('twilio', { importSdk(url) {
+    if (!url.includes('?')) return new Promise(() => {});
+  } });
+  const first = wall.state().catch(() => {});
+  await new Promise(setImmediate);
+  const next = wall.state({ heat: 2 }).catch(() => {});
+  await new Promise(setImmediate);
+  assert.deepEqual(wall.sdkRequests, ['/vendor/video-client.js']);
+  assert.equal(wall.connections.length, 0);
+
+  wall.advance(10_001);
+  await new Promise(setImmediate);
+  wall.advance(1_000);
+  await new Promise(setImmediate);
+  assert.deepEqual(wall.sdkRequests, ['/vendor/video-client.js', '/vendor/video-client.js?retry=1']);
+  assert.equal(wall.connections.length, 1);
+  await Promise.all([first, next]);
 });
