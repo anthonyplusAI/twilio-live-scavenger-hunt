@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "engines": {
-    "node": ">=26"
+    "node": ">=26.15.1"
   },
   "scripts": {
     "build": "esbuild app/client/video-entry.js --bundle --minify --format=esm --target=es2022 --outfile=app/public/vendor/video-client.js && node app/client/compress-video.mjs",

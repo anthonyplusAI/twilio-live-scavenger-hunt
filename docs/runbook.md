@@ -4,7 +4,7 @@ This guide covers local and Azure rehearsals plus the setup needed for a public 
 
 ## 1. Install and sign in
 
-From the repository root, use Node.js 26 or newer:
+Use Node.js 26.15.1 or later, then run these commands from the repository root. Confirm the version with `node --version` before starting the app.
 
 ```sh
 npm ci

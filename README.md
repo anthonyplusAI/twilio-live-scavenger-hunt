@@ -232,7 +232,7 @@ Staff can open **Manage players** in the operator view, choose a current or queu
 
 ## Quick start
 
-Requires **Node.js 26+**. No Twilio credentials are needed for a local rehearsal.
+Requires **Node.js 26.15.1 or later**. No Twilio credentials are needed for a local rehearsal.
 
 ```sh
 npm ci
