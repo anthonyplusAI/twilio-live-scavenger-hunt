@@ -1,8 +1,9 @@
 # Deploying Live Scavenger Hunt
 
-The GitHub pipeline deploys a Node 26 image to Azure Container Apps after the
-reusable CI `Validate` check passes. [Infrastructure setup](INFRA_SETUP.md)
-creates the Azure resources, GitHub OIDC trust, managed identities, and runtime
+The GitHub pipeline deploys a Node.js 26.15.1 image to Azure Container Apps
+after the reusable CI `Validate` check passes. A Node.js update takes effect
+when the new image is built and the replacement revision serves traffic.
+[Infrastructure setup](INFRA_SETUP.md) creates the Azure resources, GitHub OIDC trust, managed identities, and runtime
 environment once. App images are tagged with their commit SHA in the private
 Container Registry. GitHub does not store an Azure password or registry key.
 
@@ -34,9 +35,9 @@ is the deployment smoke target.
 ## CI and release flow
 
 1. Open a pull request to `main`. `.github/workflows/ci.yml` runs the production
-   Node version, `npm run check`, and a Dockerfile build that checks Litestream
-   and starts a rehearsal container. Both jobs must pass the `Validate`
-   aggregator. CI receives no Azure or application secrets.
+   Node.js version, `npm run check`, and a Dockerfile build that checks the
+   packaged Node.js and Litestream versions and starts a rehearsal container.
+   Both jobs must pass the `Validate` aggregator. CI receives no Azure or application secrets.
 2. Merge only after `Validate` passes. A push to `main`, or a manual dispatch of
    `.github/workflows/deploy.yml`, reruns CI and builds a SHA-tagged image in ACR
    with GitHub OIDC.

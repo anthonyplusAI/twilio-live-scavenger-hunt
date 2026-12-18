@@ -6,12 +6,13 @@ They share a single gate named **`Validate`**.
 ## Pull requests
 
 `.github/workflows/ci.yml` runs on pull requests to `main`. Its **Build and
-test** job installs the locked npm dependencies under Node.js 26 and runs
+test** job installs the locked npm dependencies under Node.js 26.15.1 and runs
 `npm run check`, which builds the Twilio Video browser bundle, runs the server
-and Blob lease tests, and checks README image and local links. It also checks deployment shell
-syntax. In parallel, **Container build and startup** builds the production
-Dockerfile, checks the bundled Litestream version, launches a rehearsal
-container with a throwaway admin password, and probes `/health`. The final
+and Blob lease tests, and checks README image and local links. It also checks
+deployment shell syntax. In parallel, **Container build and startup** builds
+the production Dockerfile, verifies Node.js 26.15.1 and the bundled Litestream
+version, launches a rehearsal container with a throwaway admin password, and
+probes `/health`. The final
 `Validate` job fails unless both jobs succeed. CI uses only source code and
 test fixtures; it receives no Azure, Twilio, OpenAI, or lead data credentials.
 

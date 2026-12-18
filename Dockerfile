@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM node:26-bookworm-slim AS build
+FROM node:26.15.1-bookworm-slim AS build
 WORKDIR /app
 
 COPY package.json package-lock.json ./
@@ -29,7 +29,7 @@ RUN set -eux; \
     tar -xzf /tmp/litestream.tar.gz -C /tmp/litestream; \
     install -m 0755 /tmp/litestream/litestream /usr/local/bin/litestream
 
-FROM node:26-bookworm-slim AS runtime
+FROM node:26.15.1-bookworm-slim AS runtime
 ENV NODE_ENV=production \
     HOST=0.0.0.0 \
     PORT=8080 \

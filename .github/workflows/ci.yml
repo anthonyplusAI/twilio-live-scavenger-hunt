@@ -18,7 +18,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@v7
         with:
-          node-version: '26'
+          node-version: '26.15.1'
           cache: npm
       - run: npm ci
       - run: npm run check
@@ -38,6 +38,8 @@ jobs:
           persist-credentials: false
       - name: Build the production image
         run: docker build --tag live-scavenger-hunt:ci .
+      - name: Check the Node.js runtime version
+        run: test "$(docker run --rm live-scavenger-hunt:ci node --version)" = v26.15.1
       - name: Check the bundled Litestream binary
         run: docker run --rm live-scavenger-hunt:ci litestream version
       - name: Smoke the container without cloud credentials
